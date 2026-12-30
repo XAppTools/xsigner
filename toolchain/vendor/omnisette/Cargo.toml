@@ -1,0 +1,50 @@
+[package]
+name = "omnisette"
+edition = "2024"
+version = "1.0.0"
+authors = ["C <claration@riseup.net>"]
+license = "MIT"
+
+[features]
+async = ["dep:async-trait"]
+default = ["dep:remove-async-await", "reqwest/blocking"]
+remote-anisette-v3 = [
+    "async",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tokio-tungstenite",
+    "dep:futures-util",
+]
+
+[dependencies]
+sha2 = "0.11"
+base64 = "0.22"
+rand = "0.8"
+plist = "1.8"
+thiserror = "2.0"
+
+hex = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "gzip", "system-proxy"] }
+uuid = { version = "1.3", features = ["v4", "fast-rng"] }
+android-loader = { git = "https://github.com/Dadoum/android-loader", branch = "bigger_pages" }
+libc = "0.2"
+log = "0.4"
+async-trait = { version = "0.1", optional = true }
+remove-async-await = { version = "1.0", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+tokio-tungstenite = { version = "0.27.0", optional = true, features = [
+    "rustls-tls-webpki-roots",
+] }
+futures-util = { version = "0.3.28", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+anyhow = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+xstore = { git = "https://github.com/XAppTools/xstore.git" }
+tempfile = "3.27"
+
+[dev-dependencies]
+tempfile = "3.27"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros"] }
+simplelog = "0.12"
