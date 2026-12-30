@@ -36,7 +36,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn data_directory() -> anyhow::Result<PathBuf> {
+/// Resolve the data path without creating it, for read-only preferences.
+pub fn data_directory() -> anyhow::Result<PathBuf> {
     let base = if cfg!(windows) {
         PathBuf::from(env::var("LOCALAPPDATA")?)
     } else if let Some(dir) = env::var_os("XDG_CONFIG_HOME").filter(|p| Path::new(p).is_absolute())
