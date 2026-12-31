@@ -1151,6 +1151,25 @@ mod tests {
             },
         )?;
         verify_macos_app(&path)?;
+        let expected = identity.cert.as_ref().unwrap();
+        let signed_binary = fs::read(path.join("Contents/MacOS/Test"))?;
+        for slice in MachFile::parse(&signed_binary)?.iter_macho() {
+            let signature = slice.code_signature()?.unwrap();
+            let cms_der = signature
+                .find_slot(CodeSigningSlot::Signature)
+                .unwrap()
+                .payload()?;
+            let original_der = expected.constructed_data();
+            let embedded_der = cms_der
+                .windows(original_der.len())
+                .find(|window| *window == original_der)
+                .context("CMS must preserve the original signed DER certificate")?;
+            let embedded =
+                x509_certificate::CapturedX509Certificate::from_der(embedded_der.to_vec())?;
+            embedded.verify_signed_by_certificate(&embedded)?;
+            let cms = cryptographic_message_syntax::asn1::rfc5652::SignedData::decode_ber(cms_der)?;
+            assert!(cms.signer_infos[0].signature_algorithm.parameters.is_none());
+        }
         identity.key = None;
         assert!(
             sign_macos_app(
@@ -1302,6 +1321,68 @@ mod tests {
         let bad_type = dir.path().join("Library.app");
         app(&bad_type, &binary(false, Platform::MacOs, MH_DYLIB)?)?;
         assert!(sign_macos_app(&bad_type, &MacSigningOptions::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn macos_cms_preserves_original_certificate_chain_der_order() -> Result<()> {
+        use x509_certificate::CapturedX509Certificate;
+        let mut ca_params = rcgen::CertificateParams::new(vec![]);
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Local Test CA");
+        let ca = rcgen::Certificate::from_params(ca_params)?;
+        let mut leaf_params = rcgen::CertificateParams::new(vec![]);
+        leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::CodeSigning];
+        leaf_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Local Test Leaf");
+        let leaf = rcgen::Certificate::from_params(leaf_params)?;
+        let root = CapturedX509Certificate::from_der(ca.serialize_der()?)?;
+        let leaf_der = CapturedX509Certificate::from_der(leaf.serialize_der_with_signer(&ca)?)?;
+        let identity = CertificateIdentity {
+            cert: Some(leaf_der.clone()),
+            key: Some(Box::new(InMemoryPrivateKey::from_pkcs8_der(
+                &leaf.serialize_private_key_der(),
+            )?)),
+        };
+        let mut settings = SigningSettings::default();
+        identity.load_into_signing_settings(&mut settings)?;
+        settings.chain_certificate(root.clone());
+        let dir = tempfile::tempdir()?;
+        let app_path = dir.path().join("Chain.app");
+        app(&app_path, &binary(false, Platform::MacOs, MH_EXECUTE)?)?;
+        UnifiedSigner::new(settings).sign_path_in_place(&app_path)?;
+        verify_macos_app(&app_path)?;
+
+        let data = fs::read(app_path.join("Contents/MacOS/Test"))?;
+        let mach = MachFile::parse(&data)?;
+        let signature = mach.iter_macho().next().unwrap().code_signature()?.unwrap();
+        let cms = signature
+            .find_slot(CodeSigningSlot::Signature)
+            .unwrap()
+            .payload()?;
+        let mut values = [root.constructed_data(), leaf_der.constructed_data()];
+        values.sort();
+        let mut positions = Vec::new();
+        for value in values {
+            positions.push(
+                cms.windows(value.len())
+                    .position(|window| window == value)
+                    .context("Missing original certificate in CMS")?,
+            );
+        }
+        assert!(
+            positions[0] < positions[1],
+            "DER certificate set is not canonically ordered"
+        );
+        let embedded_root = CapturedX509Certificate::from_der(root.constructed_data().to_vec())?;
+        let embedded_leaf =
+            CapturedX509Certificate::from_der(leaf_der.constructed_data().to_vec())?;
+        embedded_root.verify_signed_by_certificate(&embedded_root)?;
+        embedded_leaf.verify_signed_by_certificate(&embedded_root)?;
         Ok(())
     }
 }

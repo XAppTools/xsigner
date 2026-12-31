@@ -13,14 +13,22 @@ use {
         },
         error::AppleCodesignError,
     },
-    bcder::{encode::PrimitiveContent, Oid},
+    bcder::{
+        decode::Constructed,
+        encode::{self, PrimitiveContent, Values},
+        Captured, Mode, Oid, Tag,
+    },
     bytes::Bytes,
-    cryptographic_message_syntax::{asn1::rfc5652::OID_ID_DATA, SignedDataBuilder, SignerBuilder},
+    cryptographic_message_syntax::{
+        asn1::rfc5652::{OID_ID_DATA, OID_ID_SIGNED_DATA},
+        SignedDataBuilder, SignerBuilder,
+    },
     log::{info, warn},
     reqwest::Url,
     std::collections::BTreeMap,
     x509_certificate::{
-        rfc5652::AttributeValue, CapturedX509Certificate, DigestAlgorithm, KeyInfoSigner,
+        rfc5280::AlgorithmParameter, rfc5652::AttributeValue, CapturedX509Certificate,
+        DigestAlgorithm, KeyInfoSigner, SignatureAlgorithm,
     },
 };
 
@@ -289,13 +297,25 @@ impl<'a> EmbeddedSignatureBuilder<'a> {
             signer
         };
 
+        let mut original_certificates = Vec::new();
+        for cert in certificates.chain(std::iter::once(signing_cert.clone())) {
+            if !original_certificates
+                .iter()
+                .any(|existing| existing == &cert)
+            {
+                original_certificates.push(cert);
+            }
+        }
+        // CertificateSet is a DER SET OF: sort complete encoded values.
+        original_certificates.sort_by(|a, b| a.constructed_data().cmp(b.constructed_data()));
+
         let builder = SignedDataBuilder::default()
             // The default is `signed-data`. But Apple appears to use the `data` content-type,
             // in violation of RFC 5652 Section 5, which says `signed-data` should be
             // used when there are signatures.
             .content_type(Oid(OID_ID_DATA.as_ref().into()))
             .signer(signer)
-            .certificates(certificates);
+            .certificates(original_certificates.iter().cloned());
 
         let builder = if let Some(time) = signing_time {
             info!("Using signing time {}", time.to_rfc3339());
@@ -304,7 +324,58 @@ impl<'a> EmbeddedSignatureBuilder<'a> {
             builder
         };
 
-        let der = builder.build_der()?;
+        // The CMS library re-encodes certificates from parsed ASN.1, and its
+        // X.509 dependency inserts NULL parameters into AlgorithmIdentifier
+        // values that originally omitted them. This changes signed certificate
+        // bytes (e.g. for ECDSA certificates) and invalidates their signatures.
+        // Encode the CMS structure with its exact original certificate bytes.
+        let mut signed_data = builder.build_signed_data()?;
+        // The builder currently always omits CRLs. Do not silently drop one
+        // if a dependency update changes that contract.
+        if signed_data.crls.is_some()
+            || signed_data.certificates.as_ref().map(|certs| certs.len())
+                != Some(original_certificates.len())
+        {
+            return Err(AppleCodesignError::SignatureBuilder(
+                "unexpected CMS certificate or revocation information",
+            ));
+        }
+        // RFC 5753 requires absent ECDSA signatureAlgorithm parameters in CMS.
+        // An explicitly empty encoding avoids the dependency's implicit NULL.
+        for signer in signed_data.signer_infos.iter_mut() {
+            if matches!(
+                SignatureAlgorithm::try_from(&signer.signature_algorithm),
+                Ok(SignatureAlgorithm::EcdsaSha256 | SignatureAlgorithm::EcdsaSha384)
+            ) {
+                signer.signature_algorithm.parameters = Some(AlgorithmParameter::from_captured(
+                    Captured::empty(Mode::Der),
+                ));
+            }
+        }
+        let certificate_values = original_certificates
+            .iter()
+            .map(|cert| {
+                Constructed::decode(cert.constructed_data(), Mode::Der, |cons| {
+                    cons.capture(|cons| cons.take_sequence(|sequence| sequence.skip_all()))
+                })
+                .map_err(AppleCodesignError::CertificateDecode)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut der = Vec::new();
+        encode::sequence((
+            OID_ID_SIGNED_DATA.encode_ref(),
+            encode::sequence_as(
+                Tag::CTX_0,
+                encode::sequence((
+                    signed_data.version.encode(),
+                    signed_data.digest_algorithms.encode_ref(),
+                    signed_data.content_info.encode_ref(),
+                    encode::set_as(Tag::CTX_0, &certificate_values),
+                    signed_data.signer_infos.encode_ref(),
+                )),
+            ),
+        ))
+        .write_encoded(Mode::Der, &mut der)?;
 
         self.blobs.insert(
             CodeSigningSlot::Signature,
