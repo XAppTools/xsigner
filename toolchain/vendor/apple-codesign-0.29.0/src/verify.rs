@@ -23,15 +23,184 @@
 
 use {
     crate::{
+        apple_certificates::KnownCertificate,
+        certificate::{AppleCertificate, CertificateAuthorityExtension},
         code_directory::CodeDirectoryBlob,
         embedded_signature::{CodeSigningSlot, EmbeddedSignature},
         error::AppleCodesignError,
         macho::{MachFile, MachOBinary},
     },
-    cryptographic_message_syntax::{CmsError, SignedData},
+    bcder::{decode::Constructed, Integer, Mode, Oid, Tag},
+    cryptographic_message_syntax::{
+        asn1::{
+            rfc3161::{TstInfo, OID_CONTENT_TYPE_TST_INFO},
+            rfc5652::{
+                CmsVersion, DigestAlgorithmIdentifiers, EncapsulatedContentInfo, SignerInfos,
+                OID_ID_SIGNED_DATA,
+            },
+        },
+        CmsError, SignedData,
+    },
     std::path::PathBuf,
-    x509_certificate::{DigestAlgorithm, SignatureAlgorithm},
+    x509_certificate::{CapturedX509Certificate, DigestAlgorithm, SignatureAlgorithm},
 };
+
+/// Extract the original X.509 certificate encodings from CMS SignedData.
+/// Re-encoding a parsed certificate can change its signed body.
+pub fn cms_original_certificates(
+    data: &[u8],
+) -> Result<Vec<CapturedX509Certificate>, AppleCodesignError> {
+    let certificates = Constructed::decode(data, Mode::Ber, |cons| {
+        cons.take_sequence(|cons| {
+            if Oid::take_from(cons)? != OID_ID_SIGNED_DATA {
+                return Err(cons.content_err("expected CMS SignedData"));
+            }
+            cons.take_constructed_if(Tag::CTX_0, |cons| {
+                cons.take_sequence(|cons| {
+                    CmsVersion::take_from(cons)?;
+                    DigestAlgorithmIdentifiers::take_from(cons)?;
+                    EncapsulatedContentInfo::take_from(cons)?;
+                    let certificates = cons
+                        .take_opt_constructed_if(Tag::CTX_0, |cons| {
+                            let mut certificates = Vec::new();
+                            loop {
+                                let mut present = false;
+                                let certificate = cons.capture(|cons| {
+                                    present = cons
+                                        .take_opt_sequence(|sequence| sequence.skip_all())?
+                                        .is_some();
+                                    Ok(())
+                                })?;
+                                if !present {
+                                    break;
+                                }
+                                certificates.push(certificate);
+                            }
+                            Ok(certificates)
+                        })?
+                        .unwrap_or_default();
+                    cons.take_opt_constructed_if(Tag::CTX_1, |cons| cons.skip_all())?;
+                    SignerInfos::take_from(cons)?;
+                    Ok(certificates)
+                })
+            })
+        })
+    })
+    .map_err(AppleCodesignError::CertificateDecode)?;
+    certificates
+        .into_iter()
+        .map(|cert| CapturedX509Certificate::from_der(cert.as_slice().to_vec()).map_err(Into::into))
+        .collect()
+}
+
+/// Verify an RFC 3161 token's local cryptographic integrity and its binding to
+/// the signature that was sent for timestamping. This does not evaluate TSA
+/// certificate trust or revocation policy.
+pub fn verify_timestamp_token(
+    token: &SignedData,
+    signature: &[u8],
+) -> Result<(), AppleCodesignError> {
+    let invalid = |message: &str| AppleCodesignError::InvalidBinary(message.to_string());
+    let mut signers = token.signers();
+    let signer = signers
+        .next()
+        .ok_or_else(|| invalid("timestamp token has no signer"))?;
+    if signers.next().is_some() {
+        return Err(invalid("timestamp token has multiple signers"));
+    }
+    if !signer
+        .signed_attributes()
+        .is_some_and(|attrs| attrs.content_type() == &OID_CONTENT_TYPE_TST_INFO)
+    {
+        return Err(invalid("timestamp token has invalid content type"));
+    }
+    signer.verify_signature_with_signed_data(token)?;
+    signer.verify_message_digest_with_signed_data(token)?;
+    let info = timestamp_info(token)?;
+    if info.version != Integer::from(1) {
+        return Err(invalid("unsupported timestamp TSTInfo version"));
+    }
+    let algorithm = DigestAlgorithm::try_from(&info.message_imprint.hash_algorithm)?;
+    if info.message_imprint.hashed_message.to_bytes().as_ref() != algorithm.digest_data(signature) {
+        return Err(invalid("timestamp token does not match the code signature"));
+    }
+    Ok(())
+}
+
+fn timestamp_info(token: &SignedData) -> Result<TstInfo, AppleCodesignError> {
+    let content = token.signed_content().ok_or_else(|| {
+        AppleCodesignError::InvalidBinary("timestamp token is missing TSTInfo".into())
+    })?;
+    Constructed::decode(content, Mode::Der, TstInfo::take_from).map_err(|error| {
+        AppleCodesignError::InvalidBinary(format!("invalid timestamp TSTInfo: {error}"))
+    })
+}
+
+/// Verify that an explicitly requested Apple timestamp came from an Apple
+/// Timestamp CA chain. The raw certs must be used for issuer-signature checks.
+/// Revocation checking remains the responsibility of Apple's platform policy.
+pub(crate) fn verify_apple_timestamp_chain(
+    token: &SignedData,
+    token_der: &[u8],
+) -> Result<(), AppleCodesignError> {
+    let invalid = |message: &str| AppleCodesignError::InvalidBinary(message.to_string());
+    let signer = token
+        .signers()
+        .next()
+        .ok_or_else(|| invalid("timestamp token has no signer"))?;
+    let (issuer, serial) = signer
+        .certificate_issuer_and_serial()
+        .ok_or_else(|| invalid("timestamp token has no signer certificate identifier"))?;
+    let certificates = cms_original_certificates(token_der)?;
+    let mut matching = certificates
+        .iter()
+        .filter(|cert| cert.issuer_name() == issuer && cert.serial_number_asn1() == serial);
+    let certificate = matching
+        .next()
+        .ok_or_else(|| invalid("timestamp signer certificate missing"))?;
+    if matching.next().is_some() {
+        return Err(invalid("ambiguous timestamp signer certificate"));
+    }
+    let chain = certificate.resolve_signing_chain(
+        certificates
+            .iter()
+            .chain(KnownCertificate::all().iter().copied()),
+    );
+    if !chain.iter().any(|cert| cert.is_apple_root_ca())
+        || !chain.iter().any(|cert| {
+            cert.apple_ca_extensions()
+                .contains(&CertificateAuthorityExtension::AppleTimestamp)
+        })
+    {
+        return Err(invalid(
+            "timestamp signer does not chain to a known Apple Timestamp CA and Apple root",
+        ));
+    }
+    let time = chrono::DateTime::<chrono::Utc>::from(timestamp_info(token)?.gen_time);
+    if !certificate.time_constraints_valid(Some(time))
+        || chain
+            .iter()
+            .filter(|cert| !cert.is_apple_root_ca())
+            .any(|cert| !cert.time_constraints_valid(Some(time)))
+    {
+        return Err(invalid(
+            "Apple timestamp certificate was outside its validity period",
+        ));
+    }
+    let raw: &x509_certificate::rfc5280::Certificate = certificate.as_ref();
+    if !raw.iter_extensions().any(|ext| {
+        ext.id.to_string() == "2.5.29.37"
+            && ext.critical == Some(true)
+            && ext
+                .try_decode_sequence_single_oid()
+                .is_some_and(|oid| oid.to_string() == "1.3.6.1.5.5.7.3.8")
+    }) {
+        return Err(invalid(
+            "Apple timestamp signer certificate has no exclusive critical timestamp EKU",
+        ));
+    }
+    Ok(())
+}
 
 /// Context for a verification issue.
 #[derive(Clone, Debug)]

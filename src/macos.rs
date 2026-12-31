@@ -4,8 +4,9 @@ use anyhow::{Context, Result, ensure};
 use apple_codesign::cryptography::DigestType;
 use apple_codesign::{
     AppleCertificate, Blob, CodeSignatureFlags, CodeSigningCertificateExtension, CodeSigningSlot,
-    ExtendedKeyUsagePurpose, MachFile, Platform, SettingsScope, SignedMachOInfo, SigningSettings,
-    UnifiedSigner, VerificationProblemType, verify_macho,
+    ExtendedKeyUsagePurpose, KnownCertificate, MachFile, Platform, SettingsScope, SignedMachOInfo,
+    SigningSettings, UnifiedSigner, VerificationProblemType, cms_original_certificates,
+    verify_macho, verify_timestamp_token,
 };
 use cryptographic_message_syntax::SignedData;
 use plist::{Dictionary, Value};
@@ -223,7 +224,7 @@ pub fn sign_macos_app(path: &Path, options: &MacSigningOptions<'_>) -> Result<()
         }
     }
     UnifiedSigner::new(settings).sign_path_in_place(&path)?;
-    verify_macos_app(&path)?;
+    verify_application(&path, options.secure_timestamp)?;
     if let Some(identity) = options.identity {
         identity
             .key
@@ -319,9 +320,11 @@ fn validate_identity(identity: &CertificateIdentity) -> Result<()> {
         "Signing certificate is outside its validity period"
     );
     let extensions = cert.apple_code_signing_extensions();
+    let apple_chain = cert.chains_to_apple_root_ca();
     let mac_identity = extensions.contains(&CodeSigningCertificateExtension::MacDeveloper)
         || extensions.contains(&CodeSigningCertificateExtension::DeveloperIdApplication);
     let local_identity = extensions.is_empty()
+        && !apple_chain
         && cert
             .apple_extended_key_usage_purposes()
             .contains(&ExtendedKeyUsagePurpose::CodeSigning);
@@ -330,9 +333,13 @@ fn validate_identity(identity: &CertificateIdentity) -> Result<()> {
         "Use a macOS development, Developer ID Application or local code signing certificate"
     );
     ensure!(
-        !mac_identity || cert.chains_to_apple_root_ca(),
+        !mac_identity || apple_chain,
         "The macOS Apple signing certificate has no verified chain to a known Apple root"
     );
+    if local_identity && cert.issuer_name() == cert.subject_name() {
+        cert.verify_signed_by_certificate(cert)
+            .context("The self-signed local certificate has an invalid certificate signature")?;
+    }
     Ok(())
 }
 
@@ -357,17 +364,31 @@ fn validate_profile(
     let (issuer, serial) = signer
         .certificate_issuer_and_serial()
         .context("Missing profile signer certificate identifier")?;
-    let issuer_cert = cms
-        .certificates()
-        .find(|c| c.issuer_name() == issuer && c.serial_number_asn1() == serial)
+    let certificates = cms_original_certificates(data)?;
+    let mut matching = certificates
+        .iter()
+        .filter(|c| c.issuer_name() == issuer && c.serial_number_asn1() == serial);
+    let issuer_cert = matching
+        .next()
         .context("Missing profile signing certificate")?;
+    ensure!(
+        matching.next().is_none(),
+        "Ambiguous profile signing certificate"
+    );
     // Apple WWDR CPS identifies the Mac provisioning profile signing certificate by this extension.
     let issuer_asn1: &x509_certificate::rfc5280::Certificate = issuer_cert.as_ref();
     ensure!(
         issuer_asn1
             .iter_extensions()
             .any(|e| e.id.to_string() == "1.2.840.113635.4.11")
-            && issuer_cert.chains_to_apple_root_ca(),
+            && issuer_cert
+                .resolve_signing_chain(
+                    certificates
+                        .iter()
+                        .chain(KnownCertificate::all().iter().copied())
+                )
+                .into_iter()
+                .any(AppleCertificate::is_apple_root_ca),
         "Provisioning profile has no trusted macOS signing certificate"
     );
     let profile = Value::from_reader(std::io::Cursor::new(
@@ -376,12 +397,30 @@ fn validate_profile(
     ))?
     .into_dictionary()
     .context("Invalid profile content")?;
+    validate_profile_contents(
+        &profile,
+        cert.constructed_data(),
+        cert.apple_team_id().as_deref(),
+        info,
+        entitlements,
+        SystemTime::now(),
+    )
+}
+
+fn validate_profile_contents(
+    profile: &Dictionary,
+    certificate_der: &[u8],
+    certificate_team: Option<&str>,
+    info: &Dictionary,
+    entitlements: &Dictionary,
+    now: SystemTime,
+) -> Result<()> {
     let expires = profile
         .get("ExpirationDate")
         .and_then(Value::as_date)
         .context("Missing profile expiration date")?;
     ensure!(
-        SystemTime::from(expires) > SystemTime::now(),
+        SystemTime::from(expires) > now,
         "The provisioning profile has expired"
     );
     let certificates = profile
@@ -391,7 +430,7 @@ fn validate_profile(
     ensure!(
         certificates.iter().any(|item| item
             .as_data()
-            .is_some_and(|cert_bytes| cert_bytes == cert.constructed_data())),
+            .is_some_and(|cert_bytes| cert_bytes == certificate_der)),
         "Provisioning profile does not authorize the selected signing certificate"
     );
     let allowed = profile
@@ -414,7 +453,64 @@ fn validate_profile(
         allows_string(identifier, &expected),
         "Provisioning profile does not authorize {bundle_id}"
     );
-    validate_app_groups(entitlements, cert.apple_team_id().as_deref(), Some(allowed))?;
+    let team = certificate_team.context("The profile requires an Apple signing team")?;
+    if let Some(teams) = profile.get("TeamIdentifier") {
+        ensure!(
+            teams
+                .as_array()
+                .is_some_and(|teams| teams.iter().any(|entry| entry.as_string() == Some(team))),
+            "Provisioning profile has a different Apple team"
+        );
+    }
+    if let Some(allowed_team) = allowed.get("com.apple.developer.team-identifier") {
+        ensure!(
+            allowed_team.as_string() == Some(team),
+            "Provisioning profile entitlements have a different Apple team"
+        );
+    }
+    validate_app_groups(entitlements, Some(team), Some(allowed))?;
+    if let Some(groups) = entitlements.get("keychain-access-groups") {
+        for name in groups
+            .as_array()
+            .context("Keychain access groups must be an array")?
+        {
+            let name = name
+                .as_string()
+                .context("Keychain access group must be a string")?;
+            ensure!(
+                !name.is_empty() && !name.contains('*'),
+                "A code signature must claim concrete keychain access groups"
+            );
+        }
+    }
+    // macOS uses the explicit application identifier to associate restricted
+    // claims with the embedded provisioning profile.
+    let registered_app_group = entitlements
+        .get("com.apple.security.application-groups")
+        .and_then(Value::as_array)
+        .is_some_and(|groups| {
+            groups.iter().any(|group| {
+                group
+                    .as_string()
+                    .is_some_and(|group| group.starts_with("group."))
+            })
+        });
+    if registered_app_group || entitlements.contains_key("keychain-access-groups") {
+        ensure!(
+            entitlements
+                .get("com.apple.application-identifier")
+                .and_then(Value::as_string)
+                == Some(expected.as_str()),
+            "Restricted entitlements require com.apple.application-identifier = {expected}"
+        );
+        ensure!(
+            entitlements
+                .get("com.apple.developer.team-identifier")
+                .and_then(Value::as_string)
+                == Some(team),
+            "Restricted entitlements require com.apple.developer.team-identifier = {team}"
+        );
+    }
     for (name, value) in entitlements {
         if name == "com.apple.security.application-groups" {
             continue; // Each group was checked against its authorization above.
@@ -423,6 +519,12 @@ fn validate_profile(
             ensure!(
                 value.as_string() == Some(&expected),
                 "Entitlements have a different application identifier"
+            );
+        }
+        if name == "com.apple.developer.team-identifier" {
+            ensure!(
+                value.as_string() == Some(team),
+                "Entitlements have a different Apple team identifier"
             );
         }
         if let Some(allowed_value) = allowed.get(name) {
@@ -546,6 +648,10 @@ fn validate_platform<'a>(file: &Path, data: &'a [u8]) -> Result<MachFile<'a>> {
 /// Verify each Mach-O slice and the resource envelopes of a macOS application.
 /// Checks local integrity. Apple trust, Gatekeeper, revocation and runtime policy require macOS.
 pub fn verify_macos_app(path: &Path) -> Result<()> {
+    verify_application(path, false)
+}
+
+fn verify_application(path: &Path, require_timestamp: bool) -> Result<()> {
     let path = path.canonicalize()?;
     let files = application_files(&path)?;
     let (_, executable) = desktop_application(&path)?;
@@ -559,7 +665,7 @@ pub fn verify_macos_app(path: &Path) -> Result<()> {
     );
     for file in &files {
         if is_macho(file)? {
-            verify_binary(file, file == &executable)?;
+            verify_binary(file, file == &executable, require_timestamp)?;
         }
         if file.ends_with("_CodeSignature/CodeResources") {
             verify_resources(file)?;
@@ -568,7 +674,7 @@ pub fn verify_macos_app(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify_binary(file: &Path, is_main: bool) -> Result<()> {
+fn verify_binary(file: &Path, is_main: bool, require_timestamp: bool) -> Result<()> {
     let data = fs::read(file)?;
     let mach = validate_platform(file, &data)?;
     for slice in mach.iter_macho() {
@@ -619,9 +725,25 @@ fn verify_binary(file: &Path, is_main: bool) -> Result<()> {
             );
             for signer in cms.signers() {
                 signer.verify_message_digest_with_content(&directory.to_blob_bytes()?)?;
+                if let Some(token) = signer.time_stamp_token_signed_data()? {
+                    verify_timestamp_token(&token, signer.signature()).with_context(|| {
+                        format!("Timestamp verification failed for {}", file.display())
+                    })?;
+                } else {
+                    ensure!(
+                        !require_timestamp,
+                        "Requested secure timestamp missing for {}",
+                        file.display()
+                    );
+                }
             }
         } else {
             ensure!(adhoc, "Missing certificate signature in {}", file.display());
+            ensure!(
+                !require_timestamp,
+                "Requested secure timestamp missing for {}",
+                file.display()
+            );
         }
         for (_, code_directory) in signature.all_code_directories()? {
             ensure!(
@@ -1155,6 +1277,7 @@ mod tests {
             },
         )?;
         verify_macos_app(&path)?;
+        assert!(verify_application(&path, true).is_err());
         let expected = identity.cert.as_ref().unwrap();
         let mut digest = x509_certificate::DigestAlgorithm::Sha1.digester();
         digest.update(expected.constructed_data());
@@ -1422,6 +1545,275 @@ mod tests {
             CapturedX509Certificate::from_der(leaf_der.constructed_data().to_vec())?;
         embedded_root.verify_signed_by_certificate(&embedded_root)?;
         embedded_leaf.verify_signed_by_certificate(&embedded_root)?;
+        let extracted = cms_original_certificates(cms)?;
+        assert_eq!(
+            extracted
+                .iter()
+                .map(|cert| cert.constructed_data())
+                .collect::<Vec<_>>(),
+            values
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn profile_contents_authorize_only_the_requested_bundle_team_and_groups() -> Result<()> {
+        const TEAM: &str = "ABCDE12345";
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000_000);
+        let certificate = b"local fixture certificate bytes";
+        let info = Dictionary::from_iter([("CFBundleIdentifier", Value::from("org.example.App"))]);
+        let allowed = Dictionary::from_iter([
+            (
+                "com.apple.application-identifier",
+                Value::from("ABCDE12345.org.example.*"),
+            ),
+            ("com.apple.developer.team-identifier", Value::from(TEAM)),
+            (
+                "keychain-access-groups",
+                Value::Array(vec![Value::from("ABCDE12345.*")]),
+            ),
+            (
+                "com.apple.security.application-groups",
+                Value::Array(vec![Value::from("group.org.example.*")]),
+            ),
+        ]);
+        let profile = Dictionary::from_iter([
+            (
+                "ExpirationDate",
+                Value::Date(plist::Date::from(now + std::time::Duration::from_secs(600))),
+            ),
+            (
+                "DeveloperCertificates",
+                Value::Array(vec![Value::Data(certificate.to_vec())]),
+            ),
+            ("TeamIdentifier", Value::Array(vec![Value::from(TEAM)])),
+            ("Entitlements", Value::Dictionary(allowed)),
+        ]);
+        let rights = Dictionary::from_iter([
+            (
+                "com.apple.application-identifier",
+                Value::from("ABCDE12345.org.example.App"),
+            ),
+            ("com.apple.developer.team-identifier", Value::from(TEAM)),
+            (
+                "keychain-access-groups",
+                Value::Array(vec![Value::from("ABCDE12345.org.example.shared")]),
+            ),
+            (
+                "com.apple.security.application-groups",
+                Value::Array(vec![Value::from("group.org.example.shared")]),
+            ),
+            ("com.apple.security.app-sandbox", Value::from(true)),
+        ]);
+        validate_profile_contents(&profile, certificate, Some(TEAM), &info, &rights, now)?;
+        assert!(
+            validate_profile_contents(&profile, b"other cert", Some(TEAM), &info, &rights, now)
+                .is_err()
+        );
+        assert!(
+            validate_profile_contents(
+                &profile,
+                certificate,
+                Some("OTHER12345"),
+                &info,
+                &rights,
+                now
+            )
+            .is_err()
+        );
+        assert!(
+            validate_profile_contents(
+                &profile,
+                certificate,
+                Some(TEAM),
+                &info,
+                &rights,
+                now + std::time::Duration::from_secs(601)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_profile_contents(
+                &profile,
+                certificate,
+                Some(TEAM),
+                &Dictionary::from_iter([("CFBundleIdentifier", Value::from("org.unrelated.App"))]),
+                &rights,
+                now
+            )
+            .is_err()
+        );
+        for key in [
+            "com.apple.application-identifier",
+            "com.apple.developer.team-identifier",
+        ] {
+            let mut missing = rights.clone();
+            missing.remove(key);
+            assert!(
+                validate_profile_contents(&profile, certificate, Some(TEAM), &info, &missing, now)
+                    .is_err()
+            );
+        }
+        for value in [
+            Value::from("not an array"),
+            Value::Array(vec![Value::from("ABCDE12345.*")]),
+            Value::Array(vec![Value::from("OTHER12345.private")]),
+        ] {
+            let mut invalid = rights.clone();
+            invalid.insert("keychain-access-groups".into(), value);
+            assert!(
+                validate_profile_contents(&profile, certificate, Some(TEAM), &info, &invalid, now)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_signing_cannot_claim_an_apple_issuer_or_use_a_corrupt_self_signed_cert() -> Result<()>
+    {
+        use x509_certificate::CapturedX509Certificate;
+        for oid in [
+            [1, 2, 840, 113635, 100, 6, 1, 2],
+            [1, 2, 840, 113635, 100, 6, 1, 12],
+            [1, 2, 840, 113635, 100, 6, 1, 13],
+        ] {
+            let mut params = rcgen::CertificateParams::new(vec![]);
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::CodeSigning];
+            params
+                .custom_extensions
+                .push(rcgen::CustomExtension::from_oid_content(&oid, vec![5, 0]));
+            let cert = rcgen::Certificate::from_params(params)?;
+            let identity = CertificateIdentity {
+                cert: Some(CapturedX509Certificate::from_der(cert.serialize_der()?)?),
+                key: Some(Box::new(InMemoryPrivateKey::from_pkcs8_der(
+                    &cert.serialize_private_key_der(),
+                )?)),
+            };
+            assert!(validate_identity(&identity).is_err());
+        }
+        let mut params = rcgen::CertificateParams::new(vec![]);
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::CodeSigning];
+        let cert = rcgen::Certificate::from_params(params)?;
+        let mut der = cert.serialize_der()?;
+        let final_byte = der.last_mut().unwrap();
+        *final_byte ^= 1;
+        let identity = CertificateIdentity {
+            cert: Some(CapturedX509Certificate::from_der(der)?),
+            key: Some(Box::new(InMemoryPrivateKey::from_pkcs8_der(
+                &cert.serialize_private_key_der(),
+            )?)),
+        };
+        assert!(validate_identity(&identity).is_err());
+
+        // A CMS signature and Apple's profile-signer extension alone cannot
+        // make a disposable local certificate an authorized Apple issuer.
+        let mut params = rcgen::CertificateParams::new(vec![]);
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::CodeSigning];
+        params
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &[1, 2, 840, 113635, 4, 11],
+                vec![5, 0],
+            ));
+        let cert = rcgen::Certificate::from_params(params)?;
+        let fake = CertificateIdentity {
+            cert: Some(CapturedX509Certificate::from_der(cert.serialize_der()?)?),
+            key: Some(Box::new(InMemoryPrivateKey::from_pkcs8_der(
+                &cert.serialize_private_key_der(),
+            )?)),
+        };
+        let cms = cryptographic_message_syntax::SignedDataBuilder::default()
+            .content_inline(b"<plist version=\"1.0\"><dict/></plist>".to_vec())
+            .signer(cryptographic_message_syntax::SignerBuilder::new(
+                fake.key.as_ref().unwrap().as_key_info_signer(),
+                fake.cert.as_ref().unwrap().clone(),
+            ))
+            .build_der()?;
+        let error = validate_profile(&cms, Some(&fake), &Dictionary::new(), &Dictionary::new())
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("no trusted macOS signing certificate"));
+        Ok(())
+    }
+
+    #[test]
+    fn secure_timestamp_validates_the_signed_imprint_offline() -> Result<()> {
+        use cryptographic_message_syntax::{
+            Oid, SignedDataBuilder, SignerBuilder, asn1::rfc3161::OID_CONTENT_TYPE_TST_INFO,
+        };
+        // RFC 3161 TSTInfo v1, small test policy OID and fixed time, with a
+        // SHA-256 imprint for the actual signature value in this fixture.
+        let signature = b"CMS signature value for offline timestamp regression";
+        let mut tst_info =
+            hex::decode("304f02010106032a03043031300d060960864801650304020105000420")?;
+        tst_info.extend(x509_certificate::DigestAlgorithm::Sha256.digest_data(signature));
+        tst_info.extend(hex::decode("020101180f32303236303130313030303030305a")?);
+        let mut params = rcgen::CertificateParams::new(vec![]);
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::TimeStamping];
+        let certificate = rcgen::Certificate::from_params(params)?;
+        let identity = CertificateIdentity {
+            cert: Some(x509_certificate::CapturedX509Certificate::from_der(
+                certificate.serialize_der()?,
+            )?),
+            key: Some(Box::new(InMemoryPrivateKey::from_pkcs8_der(
+                &certificate.serialize_private_key_der(),
+            )?)),
+        };
+        let make_token = |content_type: Oid| -> Result<Vec<u8>> {
+            let signer = SignerBuilder::new(
+                identity.key.as_ref().unwrap().as_key_info_signer(),
+                identity.cert.as_ref().unwrap().clone(),
+            )
+            .content_type(content_type.clone());
+            Ok(SignedDataBuilder::default()
+                .content_type(content_type)
+                .content_inline(tst_info.clone())
+                .signer(signer)
+                .build_der()?)
+        };
+        let raw = make_token(Oid(OID_CONTENT_TYPE_TST_INFO.as_ref().into()))?;
+        let token = SignedData::parse_ber(&raw)?;
+        verify_timestamp_token(&token, signature)?;
+        let attribute = apple_codesign::validated_timestamp_attribute(&raw, signature, false)?;
+        assert_eq!(attribute.values[0].as_slice(), raw.as_slice());
+        assert!(apple_codesign::validated_timestamp_attribute(&raw, signature, true).is_err());
+        assert!(verify_timestamp_token(&token, b"different signature value").is_err());
+        assert!(
+            apple_codesign::validated_timestamp_attribute(
+                &raw,
+                b"different signature value",
+                false
+            )
+            .is_err()
+        );
+        let wrong_type = make_token(Oid(
+            cryptographic_message_syntax::asn1::rfc5652::OID_ID_DATA
+                .as_ref()
+                .into(),
+        ))?;
+        assert!(verify_timestamp_token(&SignedData::parse_ber(&wrong_type)?, signature).is_err());
+        let token_signature = token.signers().next().unwrap().signature();
+        let signature_offset = raw
+            .windows(token_signature.len())
+            .position(|value| value == token_signature)
+            .unwrap();
+        let mut damaged = raw.clone();
+        damaged[signature_offset + token_signature.len() - 1] ^= 1;
+        assert!(verify_timestamp_token(&SignedData::parse_ber(&damaged)?, signature).is_err());
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Timestamp.app");
+        app(&path, &binary(false, Platform::MacOs, MH_EXECUTE)?)?;
+        assert!(
+            sign_macos_app(
+                &path,
+                &MacSigningOptions {
+                    secure_timestamp: true,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

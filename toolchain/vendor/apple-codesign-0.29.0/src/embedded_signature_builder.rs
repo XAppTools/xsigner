@@ -12,6 +12,7 @@ use {
             EmbeddedSignature,
         },
         error::AppleCodesignError,
+        verify::{verify_apple_timestamp_chain, verify_timestamp_token},
     },
     bcder::{
         decode::Constructed,
@@ -20,17 +21,41 @@ use {
     },
     bytes::Bytes,
     cryptographic_message_syntax::{
-        asn1::rfc5652::{OID_ID_DATA, OID_ID_SIGNED_DATA},
-        SignedDataBuilder, SignerBuilder,
+        asn1::{
+            rfc3161::OID_TIME_STAMP_TOKEN,
+            rfc5652::{UnsignedAttributes, OID_ID_DATA, OID_ID_SIGNED_DATA},
+        },
+        time_stamp_message_http, CmsError, SignedData, SignedDataBuilder, SignerBuilder,
     },
     log::{info, warn},
     reqwest::Url,
     std::collections::BTreeMap,
     x509_certificate::{
-        rfc5280::AlgorithmParameter, rfc5652::AttributeValue, CapturedX509Certificate,
-        DigestAlgorithm, KeyInfoSigner, SignatureAlgorithm,
+        rfc5280::AlgorithmParameter,
+        rfc5652::{Attribute, AttributeValue},
+        CapturedX509Certificate, DigestAlgorithm, KeyInfoSigner, SignatureAlgorithm,
     },
 };
+
+/// Verify a returned RFC 3161 token and preserve its original DER encoding as
+/// the CMS timestamp unsigned attribute.
+pub fn validated_timestamp_attribute(
+    token_der: &[u8],
+    signature: &[u8],
+    require_apple_trust: bool,
+) -> Result<Attribute, AppleCodesignError> {
+    let token = SignedData::parse_ber(token_der)?;
+    verify_timestamp_token(&token, signature)?;
+    if require_apple_trust {
+        verify_apple_timestamp_chain(&token, token_der)?;
+    }
+    let original = Constructed::decode(token_der, Mode::Der, |cons| cons.capture_one())
+        .map_err(AppleCodesignError::CertificateDecode)?;
+    Ok(Attribute {
+        typ: Oid(OID_TIME_STAMP_TOKEN.as_ref().into()),
+        values: vec![AttributeValue::new(original)],
+    })
+}
 
 /// OID for signed attribute containing plist of code directory digests.
 ///
@@ -290,13 +315,6 @@ impl<'a> EmbeddedSignatureBuilder<'a> {
 
         let signer = signer.signed_attribute(Oid(CD_DIGESTS_OID.as_ref().into()), attributes);
 
-        let signer = if let Some(time_stamp_url) = time_stamp_url {
-            info!("Using time-stamp server {}", time_stamp_url);
-            signer.time_stamp_url(time_stamp_url.clone())?
-        } else {
-            signer
-        };
-
         let mut original_certificates = Vec::new();
         for cert in certificates.chain(std::iter::once(signing_cert.clone())) {
             if !original_certificates
@@ -350,6 +368,43 @@ impl<'a> EmbeddedSignatureBuilder<'a> {
                 signer.signature_algorithm.parameters = Some(AlgorithmParameter::from_captured(
                     Captured::empty(Mode::Der),
                 ));
+            }
+            if let Some(url) = time_stamp_url {
+                info!("Using time-stamp server {}", url);
+                let signature = signer.signature.to_bytes();
+                let algorithm = DigestAlgorithm::try_from(&signer.digest_algorithm)?;
+                let response = time_stamp_message_http(url.clone(), signature.as_ref(), algorithm)
+                    .map_err(CmsError::from)?;
+                if !response.is_success() {
+                    return Err(AppleCodesignError::SignatureBuilder(
+                        "timestamp request was rejected",
+                    ));
+                }
+                let token = response.time_stamp_token.as_ref().ok_or(
+                    AppleCodesignError::SignatureBuilder("timestamp response omitted the token"),
+                )?;
+                // ContentInfo retains the original SignedData bytes; encoding
+                // the parsed SignedData instead can corrupt TSA certificates.
+                let raw_token = Captured::from_values(
+                    Mode::Der,
+                    encode::sequence((
+                        token.content_type.encode_ref(),
+                        encode::sequence_as(Tag::CTX_0, &token.content),
+                    )),
+                );
+                let require_apple_trust = matches!(
+                    url.as_str(),
+                    "http://timestamp.apple.com/ts01" | "https://timestamp.apple.com/ts01"
+                );
+                let attribute = validated_timestamp_attribute(
+                    raw_token.as_slice(),
+                    signature.as_ref(),
+                    require_apple_trust,
+                )?;
+                signer
+                    .unsigned_attributes
+                    .get_or_insert_with(UnsignedAttributes::default)
+                    .push(attribute);
             }
         }
         let certificate_values = original_certificates
