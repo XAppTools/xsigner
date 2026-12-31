@@ -12,13 +12,14 @@ anyhow = "1.0"
 apple-codesign = { version = "0.29.0", default-features = false, path = "toolchain/vendor/apple-codesign-0.29.0" }
 base64 = "0.22"
 cbc = { version = "0.2", features = ["alloc"] }
+cryptographic-message-syntax = "0.27"
 decompress = { path = "toolchain/vendor/decompress", default-features = false }
 flate2 = "1.1"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 goblin = "0.9"
 hex = "0.4"
 hmac = "0.13"
-idevice = { version = "0.1.69", default-features = false, features = ["amfi", "core_device", "core_device_proxy", "device_info", "diagnostics_relay", "house_arrest", "installation_proxy", "misagent", "mobile_image_mounter", "pair", "ring", "rsd", "springboardservices", "syslog_relay", "sysmontap", "tss", "tunnel_tcp_stack", "usbmuxd"] }
+idevice = { version = "0.1.69", default-features = false, features = ["house_arrest", "installation_proxy", "pair", "ring", "usbmuxd"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 log = "0.4"
 omnisette = { path = "toolchain/vendor/omnisette", default-features = false, features = ["remote-anisette-v3"] }
@@ -31,7 +32,6 @@ rcgen = "0.12"
 regex = "1.11"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "gzip", "system-proxy"] }
 rsa = "0.9"
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 serde_json = { version = "1" }
 serde = { version = "1", features = ["derive"] }
 sha1 = "0.11"
@@ -39,11 +39,14 @@ sha2 = "0.11"
 srp = "0.7.0-rc.1"
 tempfile = "3.27"
 thiserror = "2.0"
-tokio = { version = "1.43", features = ["rt-multi-thread", "process"] }
+tokio = { version = "1.43", features = ["fs", "rt", "sync", "time"] }
 uuid = { version = "1.3", features = ["v4", "fast-rng"] }
 x509-certificate = "0.24"
 xstore = { git = "https://github.com/XAppTools/xstore.git" }
 zip = "8.6"
+
+[dev-dependencies]
+tokio = { version = "1.43", features = ["macros"] }
 
 [target.'cfg(windows)'.dependencies]
 reqwest = { version = "0.13", default-features = true, features = ["json", "rustls", "gzip", "system-proxy", "native-tls"] }

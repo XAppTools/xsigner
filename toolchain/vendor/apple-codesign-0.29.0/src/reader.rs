@@ -24,6 +24,7 @@ use {
     },
     cryptographic_message_syntax::{SignedData, SignerInfo},
     goblin::mach::{fat::FAT_MAGIC, parse_magic_and_ctx},
+    object::macho::FAT_MAGIC_64,
     serde::Serialize,
     std::{
         fmt::Debug,
@@ -53,7 +54,7 @@ impl MachOType {
 
         let magic = goblin::mach::peek(&header, 0)?;
 
-        if magic == FAT_MAGIC {
+        if matches!(magic, FAT_MAGIC | FAT_MAGIC_64) {
             Ok(Some(Self::Mach))
         } else if let Ok((_, Some(_))) = parse_magic_and_ctx(&header, 0) {
             Ok(Some(Self::MachO))

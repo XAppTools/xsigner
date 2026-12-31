@@ -1207,6 +1207,13 @@ impl<'key> SigningSettings<'key> {
         prefix: String,
         preserve_settings: &[ScopedSetting],
     ) -> Self {
+        // Bundle discovery uses host separators. Scopes may use either host
+        // separators or the slash-delimited paths used by code signatures.
+        let normalize = |value: &str| {
+            if cfg!(windows) { value.replace('\\', "/") } else { value.to_string() }
+        };
+        let main_path = normalize(main_path);
+        let prefix = normalize(&prefix);
         self.clone_with_filter_map(|setting, key| match key {
             SettingsScope::Main => {
                 if preserve_settings.contains(&setting) {
@@ -1216,6 +1223,7 @@ impl<'key> SigningSettings<'key> {
                 }
             }
             SettingsScope::Path(path) => {
+                let path = normalize(&path);
                 if path == main_path {
                     Some(SettingsScope::Main)
                 } else {
@@ -1243,6 +1251,7 @@ impl<'key> SigningSettings<'key> {
             }
 
             SettingsScope::PathMultiArchIndex(path, index) => {
+                let path = normalize(&path);
                 if path == main_path {
                     Some(SettingsScope::MultiArchIndex(index))
                 } else {
@@ -1251,6 +1260,7 @@ impl<'key> SigningSettings<'key> {
                 }
             }
             SettingsScope::PathMultiArchCpuType(path, cpu_type) => {
+                let path = normalize(&path);
                 if path == main_path {
                     Some(SettingsScope::MultiArchCpuType(cpu_type))
                 } else {

@@ -23,6 +23,82 @@ pub struct CertificateIdentity {
     pub key: Option<Box<dyn PrivateKey>>,
 }
 
+/// A reusable development key for one App Store Connect issuer.
+/// Keep the lock through provisioning so simultaneous builds cannot issue twice.
+pub struct DevelopmentKey {
+    key: RsaPrivateKey,
+    _lock: fs::File,
+}
+
+impl DevelopmentKey {
+    pub fn open(root: PathBuf, issuer: uuid::Uuid) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        use std::io::Write;
+        let dir = root.join("connect").join(issuer.to_string());
+        fs::create_dir_all(&dir)?;
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("signing.lock"))?;
+        lock.try_lock()
+            .context("Cannot lock this issuer's signing key. Check for another signing job")?;
+        let path = dir.join(if cfg!(windows) {
+            "key.dpapi"
+        } else {
+            "key.pem"
+        });
+        let key = if path.try_exists()? {
+            let bytes = xstore::secrets::decode(&fs::read(&path)?)?;
+            RsaPrivateKey::from_pkcs8_pem(std::str::from_utf8(&bytes)?)?
+        } else {
+            let key = RsaPrivateKey::new(&mut OsRng, 2048)?;
+            let pem = key.to_pkcs8_pem(Default::default())?;
+            // Persist before submitting a CSR so an interrupted request is recoverable.
+            let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+            file.write_all(&xstore::secrets::encode(pem.as_bytes())?)?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(path)?;
+            key
+        };
+        Ok(Self { key, _lock: lock })
+    }
+
+    pub fn request(&self) -> Result<String, Error> {
+        certificate_request(&self.key)
+    }
+
+    pub fn identity(&self, der: &[u8]) -> Result<Option<CertificateIdentity>, Error> {
+        let cert = CapturedX509Certificate::from_der(der)?;
+        if !cert.time_constraints_valid(None)
+            || self.key.to_public_key().to_pkcs1_der()?.as_bytes()
+                != cert.public_key_data().as_ref()
+        {
+            return Ok(None);
+        }
+        CertificateIdentity::from_session_key(cert, &self.key).map(Some)
+    }
+}
+
+fn certificate_request(priv_key: &RsaPrivateKey) -> Result<String, Error> {
+    let priv_key_der = priv_key.to_pkcs8_der()?;
+    let priv_key_pair = KeyPair::from_der(priv_key_der.as_bytes())?;
+
+    let mut params = rcgen::CertificateParams::new(vec![]);
+    params.alg = &PKCS_RSA_SHA256;
+    params.key_pair = Some(priv_key_pair);
+
+    let dn = &mut params.distinguished_name;
+    dn.push(DnType::CountryName, "US");
+    dn.push(DnType::StateOrProvinceName, "STATE");
+    dn.push(DnType::LocalityName, "LOCAL");
+    dn.push(DnType::OrganizationName, "ORGNIZATION");
+    dn.push(DnType::CommonName, "CN");
+
+    Ok(rcgen::Certificate::from_params(params)?.serialize_request_pem()?)
+}
+
 impl CertificateIdentity {
     pub fn from_pkcs12(data: &[u8], password: &str) -> Result<Self, Error> {
         use p12_keystore::{KeyStore, KeyStoreEntry};
@@ -212,21 +288,7 @@ impl CertificateIdentity {
         machine_name: &str,
     ) -> Result<(Cert, RsaPrivateKey), Error> {
         let priv_key = RsaPrivateKey::new(&mut OsRng, 2048)?;
-        let priv_key_der = priv_key.to_pkcs8_der()?;
-        let priv_key_pair = KeyPair::from_der(priv_key_der.as_bytes())?;
-
-        let mut params = rcgen::CertificateParams::new(vec![]);
-        params.alg = &PKCS_RSA_SHA256;
-        params.key_pair = Some(priv_key_pair);
-
-        let dn = &mut params.distinguished_name;
-        dn.push(DnType::CountryName, "US");
-        dn.push(DnType::StateOrProvinceName, "STATE");
-        dn.push(DnType::LocalityName, "LOCAL");
-        dn.push(DnType::OrganizationName, "ORGNIZATION");
-        dn.push(DnType::CommonName, "CN");
-
-        let cert_csr = rcgen::Certificate::from_params(params)?.serialize_request_pem()?;
+        let cert_csr = certificate_request(&priv_key)?;
 
         let cert_id = match session
             .qh_submit_cert_csr(team_id, cert_csr, machine_name)
@@ -271,6 +333,47 @@ impl CertificateIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issuer_key_survives_retry_and_rejects_another_identity() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let issuer = uuid::Uuid::new_v4();
+        let open = || DevelopmentKey::open(dir.path().to_owned(), issuer);
+        let key = open()?;
+        assert!(open().is_err());
+        let csr = key.request()?;
+        assert!(csr.contains("BEGIN CERTIFICATE REQUEST"));
+        let mut params = rcgen::CertificateParams::new(vec![]);
+        params.alg = &PKCS_RSA_SHA256;
+        params.key_pair = Some(KeyPair::from_der(key.key.to_pkcs8_der()?.as_bytes())?);
+        let der = rcgen::Certificate::from_params(params)?.serialize_der()?;
+        drop(key);
+        let restored = open()?;
+        assert_eq!(restored.request()?, csr);
+        assert!(restored.identity(&der)?.is_some());
+        let other =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()])?.serialize_der()?;
+        assert!(restored.identity(&other)?.is_none());
+        drop(restored);
+        let path = dir
+            .path()
+            .join("connect")
+            .join(issuer.to_string())
+            .join(if cfg!(windows) {
+                "key.dpapi"
+            } else {
+                "key.pem"
+            });
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
+        }
+        fs::write(&path, b"broken")?;
+        assert!(open().is_err());
+        assert_eq!(fs::read(path)?, b"broken");
+        Ok(())
+    }
 
     #[test]
     fn session_reuses_only_the_matching_machine_and_key() {

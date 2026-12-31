@@ -1,0 +1,1044 @@
+//! Desktop package signing using the shared Mach-O and bundle signer.
+use crate::{CertificateIdentity, MachOExt};
+use anyhow::{Context, Result, ensure};
+use apple_codesign::cryptography::DigestType;
+use apple_codesign::{
+    AppleCertificate, Blob, CodeSignatureFlags, CodeSigningCertificateExtension, CodeSigningSlot,
+    ExtendedKeyUsagePurpose, MachFile, Platform, SettingsScope, SignedMachOInfo, SigningSettings,
+    UnifiedSigner, VerificationProblemType, verify_macho,
+};
+use cryptographic_message_syntax::SignedData;
+use plist::{Dictionary, Value};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{ErrorKind, Read},
+    path::{Component, Path, PathBuf},
+    time::SystemTime,
+};
+
+/// Local signing options for a staged macOS application.
+#[derive(Default)]
+pub struct MacSigningOptions<'a> {
+    /// Omit the identity to request ad hoc signing.
+    pub identity: Option<&'a CertificateIdentity>,
+    pub entitlements: Option<&'a Path>,
+    /// Path within the application to each nested executable and its entitlements.
+    pub nested_entitlements: BTreeMap<PathBuf, Dictionary>,
+    pub provisioning_profile: Option<&'a Path>,
+    pub hardened_runtime: bool,
+    pub secure_timestamp: bool,
+}
+
+/// Sign an application and all nested code, then check its signatures and sealed resources.
+/// The caller owns staging and publication. On failure discard the staged bundle.
+pub fn sign_macos_app(path: &Path, options: &MacSigningOptions<'_>) -> Result<()> {
+    let path = path.canonicalize()?;
+    let files = application_files(&path)?;
+    let (info, main_executable) = desktop_application(&path)?;
+    ensure!(
+        is_macho(&main_executable)?,
+        "Application executable is not Mach-O"
+    );
+    let mut settings = SigningSettings::default();
+    settings.set_shallow(false);
+    let mut entitlements = Dictionary::new();
+    if let Some(file) = options.entitlements {
+        entitlements = Value::from_file(file)?
+            .into_dictionary()
+            .context("Entitlements must be a plist dictionary")?;
+    }
+    let mut xml = Vec::new();
+    Value::Dictionary(entitlements.clone()).to_writer_xml(&mut xml)?;
+    settings.set_entitlements_xml(SettingsScope::Main, std::str::from_utf8(&xml)?)?;
+    for (relative, entitlements) in &options.nested_entitlements {
+        ensure!(
+            relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_))),
+            "Invalid nested entitlement path {}",
+            relative.display()
+        );
+        let target = path.join(relative);
+        ensure!(
+            files.contains(&target) && is_macho(&target)?,
+            "Nested entitlement executable does not exist: {}",
+            relative.display()
+        );
+        if entitlements.contains_key("keychain-access-groups") {
+            let profile = target
+                .parent()
+                .filter(|parent| parent.file_name().is_some_and(|name| name == "MacOS"))
+                .and_then(Path::parent)
+                .map(|base| base.join("embedded.provisionprofile"));
+            ensure!(
+                profile.is_some_and(|profile| profile.is_file() && !profile.is_symlink()),
+                "Keychain access groups require a matching nested macOS provisioning profile for {}",
+                relative.display()
+            );
+        }
+        let mut xml = Vec::new();
+        Value::Dictionary(entitlements.clone()).to_writer_xml(&mut xml)?;
+        settings.set_entitlements_xml(
+            SettingsScope::Path(relative.to_string_lossy().replace('\\', "/")),
+            std::str::from_utf8(&xml)?,
+        )?;
+    }
+
+    if let Some(identity) = options.identity {
+        validate_identity(identity)?;
+        identity.load_into_signing_settings(&mut settings)?;
+    }
+    ensure!(
+        options.identity.is_some() || !options.secure_timestamp,
+        "A secure timestamp requires certificate signing"
+    );
+    if options.secure_timestamp {
+        settings.set_time_stamp_url("http://timestamp.apple.com/ts01")?;
+    }
+
+    for file in &files {
+        if is_macho(file)? {
+            let data = fs::read(file)?;
+            validate_platform(file, &data)?;
+            if options.hardened_runtime {
+                let relative = file
+                    .strip_prefix(&path)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                settings.add_code_signature_flags(
+                    SettingsScope::Path(relative),
+                    CodeSignatureFlags::RUNTIME,
+                );
+            }
+        }
+    }
+    if options.hardened_runtime {
+        settings.add_code_signature_flags(SettingsScope::Main, CodeSignatureFlags::RUNTIME);
+    }
+
+    // macOS embeds the provisioned rights in Contents and signs the profile as a resource.
+    let embedded_profile = path.join("Contents/embedded.provisionprofile");
+    ensure!(
+        !embedded_profile.is_symlink(),
+        "Embedded provisioning profile must be a regular file"
+    );
+    if let Some(profile) = options.provisioning_profile {
+        let data = fs::read(profile)?;
+        validate_profile(&data, options.identity, &info, &entitlements)?;
+        fs::write(&embedded_profile, data)?;
+    } else if embedded_profile.exists() {
+        validate_profile(
+            &fs::read(&embedded_profile)?,
+            options.identity,
+            &info,
+            &entitlements,
+        )?;
+    } else {
+        ensure!(
+            !entitlements.contains_key("keychain-access-groups"),
+            "Keychain access groups require a matching macOS provisioning profile"
+        );
+    }
+    for file in &files {
+        ensure!(
+            file.file_name()
+                .is_none_or(|name| name != "embedded.mobileprovision"),
+            "An iOS provisioning profile was embedded in {}",
+            file.display()
+        );
+        if file != &embedded_profile
+            && file
+                .file_name()
+                .is_some_and(|name| name == "embedded.provisionprofile")
+        {
+            let contents = file.parent().context("Invalid nested profile path")?;
+            ensure!(
+                contents.file_name().is_some_and(|name| name == "Contents"),
+                "Unexpected nested profile location {}",
+                file.display()
+            );
+            let nested_info = Value::from_file(contents.join("Info.plist"))?
+                .into_dictionary()
+                .context("Invalid nested Info.plist")?;
+            let executable = nested_info
+                .get("CFBundleExecutable")
+                .and_then(Value::as_string)
+                .context("Missing nested CFBundleExecutable")?;
+            ensure!(single_name(executable), "Invalid nested CFBundleExecutable");
+            let nested_executable = contents.join("MacOS").join(executable);
+            let profile = fs::read(file)?;
+            if let Some(nested_entitlements) = options
+                .nested_entitlements
+                .get(nested_executable.strip_prefix(&path)?)
+            {
+                validate_profile(
+                    &profile,
+                    options.identity,
+                    &nested_info,
+                    nested_entitlements,
+                )?;
+            } else {
+                let binary = fs::read(&nested_executable)?;
+                for slice in MachFile::parse(&binary)?.iter_macho() {
+                    let nested_entitlements = slice.embedded_entitlements()?.unwrap_or_default();
+                    validate_profile(
+                        &profile,
+                        options.identity,
+                        &nested_info,
+                        &nested_entitlements,
+                    )?;
+                }
+            }
+        }
+    }
+    UnifiedSigner::new(settings).sign_path_in_place(&path)?;
+    verify_macos_app(&path)?;
+    if let Some(identity) = options.identity {
+        identity
+            .key
+            .as_ref()
+            .context("Missing signing key")?
+            .finish()?;
+    }
+    Ok(())
+}
+
+fn validate_identity(identity: &CertificateIdentity) -> Result<()> {
+    let cert = identity
+        .cert
+        .as_ref()
+        .context("Supply a signing certificate")?;
+    let key = identity
+        .key
+        .as_ref()
+        .context("Supply the private key for the signing certificate")?;
+    ensure!(
+        key.as_key_info_signer().public_key_data() == cert.public_key_data(),
+        "Private key does not match the signing certificate"
+    );
+    ensure!(
+        cert.time_constraints_valid(None),
+        "Signing certificate is outside its validity period"
+    );
+    let extensions = cert.apple_code_signing_extensions();
+    let mac_identity = extensions.contains(&CodeSigningCertificateExtension::MacDeveloper)
+        || extensions.contains(&CodeSigningCertificateExtension::DeveloperIdApplication);
+    let local_identity = extensions.is_empty()
+        && cert
+            .apple_extended_key_usage_purposes()
+            .contains(&ExtendedKeyUsagePurpose::CodeSigning);
+    ensure!(
+        mac_identity || local_identity,
+        "Use a macOS development, Developer ID Application or local code signing certificate"
+    );
+    ensure!(
+        !mac_identity || cert.chains_to_apple_root_ca(),
+        "The macOS Apple signing certificate has no verified chain to a known Apple root"
+    );
+    Ok(())
+}
+
+fn validate_profile(
+    data: &[u8],
+    identity: Option<&CertificateIdentity>,
+    info: &Dictionary,
+    entitlements: &Dictionary,
+) -> Result<()> {
+    let cert = identity
+        .and_then(|id| id.cert.as_ref())
+        .context("A provisioning profile requires a signing certificate")?;
+    let cms = SignedData::parse_ber(data).context("Invalid macOS provisioning profile CMS")?;
+    let mut signers = cms.signers();
+    let signer = signers.next().context("Missing profile signer")?;
+    ensure!(
+        signers.next().is_none(),
+        "Unexpected multiple profile signers"
+    );
+    signer.verify_signature_with_signed_data(&cms)?;
+    signer.verify_message_digest_with_signed_data(&cms)?;
+    let (issuer, serial) = signer
+        .certificate_issuer_and_serial()
+        .context("Missing profile signer certificate identifier")?;
+    let issuer_cert = cms
+        .certificates()
+        .find(|c| c.issuer_name() == issuer && c.serial_number_asn1() == serial)
+        .context("Missing profile signing certificate")?;
+    // Apple WWDR CPS identifies the Mac provisioning profile signing certificate by this extension.
+    let issuer_asn1: &x509_certificate::rfc5280::Certificate = issuer_cert.as_ref();
+    ensure!(
+        issuer_asn1
+            .iter_extensions()
+            .any(|e| e.id.to_string() == "1.2.840.113635.4.11")
+            && issuer_cert.chains_to_apple_root_ca(),
+        "Provisioning profile has no trusted macOS signing certificate"
+    );
+    let profile = Value::from_reader(std::io::Cursor::new(
+        cms.signed_content()
+            .context("Missing signed profile content")?,
+    ))?
+    .into_dictionary()
+    .context("Invalid profile content")?;
+    let expires = profile
+        .get("ExpirationDate")
+        .and_then(Value::as_date)
+        .context("Missing profile expiration date")?;
+    ensure!(
+        SystemTime::from(expires) > SystemTime::now(),
+        "The provisioning profile has expired"
+    );
+    let certificates = profile
+        .get("DeveloperCertificates")
+        .and_then(Value::as_array)
+        .context("Missing profile certificates")?;
+    ensure!(
+        certificates.iter().any(|item| item
+            .as_data()
+            .is_some_and(|cert_bytes| cert_bytes == cert.constructed_data())),
+        "Provisioning profile does not authorize the selected signing certificate"
+    );
+    let allowed = profile
+        .get("Entitlements")
+        .and_then(Value::as_dictionary)
+        .context("Missing profile entitlements")?;
+    let bundle_id = info
+        .get("CFBundleIdentifier")
+        .and_then(Value::as_string)
+        .context("Missing app identifier")?;
+    let identifier = allowed
+        .get("com.apple.application-identifier")
+        .and_then(Value::as_string)
+        .context("Missing macOS profile application identifier")?;
+    let (prefix, _) = identifier
+        .split_once('.')
+        .context("Invalid profile identifier")?;
+    let expected = format!("{prefix}.{bundle_id}");
+    ensure!(
+        allows_string(identifier, &expected),
+        "Provisioning profile does not authorize {bundle_id}"
+    );
+    for (name, value) in entitlements {
+        if name == "com.apple.application-identifier" {
+            ensure!(
+                value.as_string() == Some(&expected),
+                "Entitlements have a different application identifier"
+            );
+        }
+        if let Some(allowed_value) = allowed.get(name) {
+            ensure!(
+                allows_value(allowed_value, value),
+                "Provisioning profile does not authorize entitlement {name}"
+            );
+        } else {
+            ensure!(
+                name != "keychain-access-groups"
+                    && name != "com.apple.application-identifier"
+                    && name != "com.apple.developer.team-identifier",
+                "Provisioning profile does not contain entitlement {name}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn allows_string(pattern: &str, value: &str) -> bool {
+    pattern == value
+        || pattern
+            .strip_suffix('*')
+            .is_some_and(|prefix| value.starts_with(prefix))
+}
+
+fn allows_value(allowed: &Value, requested: &Value) -> bool {
+    match (allowed, requested) {
+        (Value::String(pattern), Value::String(value)) => allows_string(pattern, value),
+        (Value::Array(allowed), Value::Array(requested)) => requested
+            .iter()
+            .all(|value| allowed.iter().any(|item| allows_value(item, value))),
+        _ => allowed == requested,
+    }
+}
+
+fn desktop_application(path: &Path) -> Result<(Dictionary, PathBuf)> {
+    ensure!(
+        path.extension().is_some_and(|ext| ext == "app"),
+        "Select a macOS .app directory"
+    );
+    let info = Value::from_file(path.join("Contents/Info.plist"))?
+        .into_dictionary()
+        .context("Invalid application Info.plist")?;
+    let executable = info
+        .get("CFBundleExecutable")
+        .and_then(Value::as_string)
+        .context("Missing CFBundleExecutable")?;
+    ensure!(
+        single_name(executable),
+        "Invalid CFBundleExecutable in {}",
+        path.display()
+    );
+    let executable = path.join("Contents/MacOS").join(executable);
+    ensure!(
+        executable.is_file() && !executable.is_symlink(),
+        "Missing application executable {}",
+        executable.display()
+    );
+    Ok((info, executable))
+}
+
+fn single_name(value: &str) -> bool {
+    !value.contains(['/', '\\', ':'])
+        && matches!(
+            Path::new(value).components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(_)]
+        )
+}
+
+fn application_files(root: &Path) -> Result<Vec<PathBuf>> {
+    Ok(crate::bundle::desktop_entries(root)?
+        .into_iter()
+        .filter_map(|(path, ty)| ty.is_file().then_some(path))
+        .collect())
+}
+
+fn is_macho(file: &Path) -> Result<bool> {
+    let mut magic = [0; 4];
+    match File::open(file)?.read_exact(&mut magic) {
+        Ok(()) => Ok(crate::bundle::desktop_macho_magic(magic)),
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn validate_platform<'a>(file: &Path, data: &'a [u8]) -> Result<MachFile<'a>> {
+    let mach =
+        MachFile::parse(data).with_context(|| format!("Invalid Mach-O {}", file.display()))?;
+    ensure!(
+        !mach.has_archive_slices() && mach.iter_macho().next().is_some(),
+        "Expected only Mach-O executable slices in {}",
+        file.display()
+    );
+    for slice in mach.iter_macho() {
+        ensure!(
+            slice
+                .find_targeting()?
+                .is_some_and(|target| target.platform == Platform::MacOs),
+            "Mach-O slice in {} does not target macOS",
+            file.display()
+        );
+    }
+    Ok(mach)
+}
+
+/// Verify each Mach-O slice and the resource envelopes of a macOS application.
+/// Checks local integrity. Apple trust, Gatekeeper, revocation and runtime policy require macOS.
+pub fn verify_macos_app(path: &Path) -> Result<()> {
+    let path = path.canonicalize()?;
+    let files = application_files(&path)?;
+    let (_, executable) = desktop_application(&path)?;
+    ensure!(
+        is_macho(&executable)?,
+        "Application executable is not Mach-O"
+    );
+    ensure!(
+        path.join("Contents/_CodeSignature/CodeResources").is_file(),
+        "Missing application CodeResources"
+    );
+    for file in &files {
+        if is_macho(file)? {
+            verify_binary(file)?;
+        }
+        if file.ends_with("_CodeSignature/CodeResources") {
+            verify_resources(file)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_binary(file: &Path) -> Result<()> {
+    let data = fs::read(file)?;
+    let mach = validate_platform(file, &data)?;
+    for slice in mach.iter_macho() {
+        let signature = slice.code_signature()?.context("Missing code signature")?;
+        let directory = signature
+            .code_directory()?
+            .context("Missing code directory")?;
+        let adhoc = directory.flags.contains(CodeSignatureFlags::ADHOC);
+        if directory
+            .slot_digests()
+            .get(&CodeSigningSlot::ResourceDir)
+            .is_some_and(|digest| !digest.is_null())
+        {
+            let parent = file.parent().context("Missing binary parent")?;
+            let base = if parent.file_name().is_some_and(|name| name == "MacOS") {
+                parent.parent().context("Missing binary bundle")?
+            } else {
+                parent
+            };
+            ensure!(
+                base.join("_CodeSignature/CodeResources").is_file(),
+                "Missing resource envelope for {}",
+                file.display()
+            );
+        }
+        for problem in verify_macho(slice) {
+            ensure!(
+                adhoc
+                    && matches!(
+                        problem.problem,
+                        VerificationProblemType::NoCryptographicSignature
+                    ),
+                "Signature check failed for {}: {problem}",
+                file.display()
+            );
+        }
+        if let Some(cms) = signature.signed_data()? {
+            ensure!(
+                !adhoc && cms.signers().count() > 0,
+                "Invalid CMS in {}",
+                file.display()
+            );
+            for signer in cms.signers() {
+                signer.verify_message_digest_with_content(&directory.to_blob_bytes()?)?;
+            }
+        } else {
+            ensure!(adhoc, "Missing certificate signature in {}", file.display());
+        }
+        for (_, code_directory) in signature.all_code_directories()? {
+            let actual = slice.code_digests(
+                code_directory.digest_type,
+                code_directory.page_size as usize,
+            )?;
+            ensure!(
+                actual
+                    == code_directory
+                        .code_digests
+                        .iter()
+                        .map(|d| d.to_vec())
+                        .collect::<Vec<_>>(),
+                "Alternate code directory mismatch for {}",
+                file.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verify_resources(resources: &Path) -> Result<()> {
+    let base = resources
+        .parent()
+        .and_then(Path::parent)
+        .context("Invalid CodeResources path")?;
+    let info_path = if base.join("Info.plist").is_file() {
+        base.join("Info.plist")
+    } else {
+        base.join("Resources/Info.plist")
+    };
+    let info_data = fs::read(&info_path)?;
+    let info = Value::from_reader(std::io::Cursor::new(&info_data))?
+        .into_dictionary()
+        .context("Invalid bundle Info.plist")?;
+    let data = fs::read(resources)?;
+    let mut main = None;
+    if let Some(name) = info.get("CFBundleExecutable").and_then(Value::as_string) {
+        ensure!(single_name(name), "Invalid bundle executable name {name}");
+        let executable = if base.join("MacOS").is_dir() {
+            base.join("MacOS").join(name)
+        } else {
+            base.join(name)
+        };
+        let binary = fs::read(&executable)?;
+        main = Some(executable);
+        for slice in MachFile::parse(&binary)?.iter_macho() {
+            let sig = slice
+                .code_signature()?
+                .context("Missing bundle signature")?;
+            for (_, directory) in sig.all_code_directories()? {
+                for (slot, content) in [
+                    (CodeSigningSlot::Info, &info_data),
+                    (CodeSigningSlot::ResourceDir, &data),
+                ] {
+                    let digest = directory
+                        .slot_digests()
+                        .get(&slot)
+                        .context("Missing external code directory digest")?
+                        .to_vec();
+                    ensure!(
+                        digest == directory.digest_type.digest_data(content)?,
+                        "Bundle seal mismatch at {}",
+                        resources.display()
+                    );
+                }
+            }
+        }
+    }
+    let manifest = Value::from_reader(std::io::Cursor::new(data))?
+        .into_dictionary()
+        .context("Invalid resource envelope")?;
+    let entries = manifest
+        .get("files2")
+        .and_then(Value::as_dictionary)
+        .context("Missing modern resource envelope")?;
+    for (name, record) in entries {
+        let relative = Path::new(name);
+        ensure!(
+            relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+                && !name.contains(['\\', ':']),
+            "Invalid sealed resource path {name}"
+        );
+        let path = base.join(relative);
+        let record = record
+            .as_dictionary()
+            .context("Invalid sealed resource record")?;
+        if !path.try_exists()? && record.get("optional").and_then(Value::as_boolean) == Some(true) {
+            continue;
+        }
+        if let Some(link) = record.get("symlink").and_then(Value::as_string) {
+            ensure!(
+                fs::read_link(&path)?.to_string_lossy().replace('\\', "/") == link,
+                "Changed symlink at {}",
+                path.display()
+            );
+        } else if let Some(cdhash) = record.get("cdhash").and_then(Value::as_data) {
+            let executable = if path.is_dir() {
+                nested_bundle_executable(&path)?
+            } else {
+                path.clone()
+            };
+            let bundle_info = SignedMachOInfo::parse_data(&fs::read(executable)?)?;
+            let digest =
+                DigestType::Sha256Truncated.digest_data(&bundle_info.code_directory_blob)?;
+            ensure!(
+                digest == cdhash,
+                "Nested signature changed at {}",
+                path.display()
+            );
+        } else {
+            let bytes = fs::read(&path)?;
+            let mut verified = false;
+            for (name, digest_type) in [("hash", DigestType::Sha1), ("hash2", DigestType::Sha256)] {
+                if let Some(hash) = record.get(name).and_then(Value::as_data) {
+                    ensure!(
+                        digest_type.digest_data(&bytes)? == hash,
+                        "Sealed resource changed at {}",
+                        path.display()
+                    );
+                    verified = true;
+                }
+            }
+            ensure!(verified, "Missing resource hash for {}", path.display());
+        }
+    }
+    let rules = manifest
+        .get("rules2")
+        .and_then(Value::as_dictionary)
+        .context("Missing modern resource rules")?;
+    verify_resource_inventory(base, base, entries, rules, main.as_deref())?;
+    Ok(())
+}
+
+fn verify_resource_inventory(
+    base: &Path,
+    dir: &Path,
+    entries: &Dictionary,
+    rules: &Dictionary,
+    main: Option<&Path>,
+) -> Result<()> {
+    let mut matcher = Vec::new();
+    for (pattern, rule) in rules {
+        let (weight, omit) = rule.as_dictionary().map_or((1.0, false), |dict| {
+            (
+                dict.get("weight").and_then(Value::as_real).unwrap_or(1.0),
+                dict.get("omit")
+                    .and_then(Value::as_boolean)
+                    .unwrap_or(false),
+            )
+        });
+        matcher.push((weight, omit, regex::Regex::new(pattern)?));
+    }
+    matcher.sort_by(|a, b| b.0.total_cmp(&a.0));
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        entries: &Dictionary,
+        matcher: &[(f64, bool, regex::Regex)],
+        main: Option<&Path>,
+    ) -> Result<()> {
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            let path = item.path();
+            let name = path
+                .strip_prefix(base)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if matches!(
+                name.as_ref(),
+                "_CodeSignature" | "CodeResources" | "_MASReceipt"
+            ) || main == Some(path.as_path())
+            {
+                continue;
+            }
+            if matcher
+                .iter()
+                .find(|(_, _, rule)| rule.is_match(&name))
+                .is_some_and(|(_, omit, _)| *omit)
+            {
+                continue;
+            }
+            if entries.contains_key(name.as_ref()) {
+                continue;
+            }
+            if item.file_type()?.is_dir() {
+                walk(base, &path, entries, matcher, main)?;
+            } else {
+                ensure!(false, "Unsealed resource in {}", path.display());
+            }
+        }
+        Ok(())
+    }
+    walk(base, dir, entries, &matcher, main)
+}
+
+fn nested_bundle_executable(path: &Path) -> Result<PathBuf> {
+    for (info, bin) in [
+        ("Contents/Info.plist", "Contents/MacOS"),
+        ("Resources/Info.plist", ""),
+        ("Info.plist", ""),
+        ("Versions/Current/Resources/Info.plist", "Versions/Current"),
+    ] {
+        let info = path.join(info);
+        if info.is_file() {
+            let value = Value::from_file(info)?;
+            let name = value
+                .as_dictionary()
+                .and_then(|d| d.get("CFBundleExecutable"))
+                .and_then(Value::as_string)
+                .context("Missing nested bundle executable")?;
+            ensure!(
+                single_name(name),
+                "Invalid nested bundle executable name {name}"
+            );
+            return Ok(path.join(bin).join(name));
+        }
+    }
+    anyhow::bail!("No Info.plist in nested bundle {}", path.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apple_codesign::{
+        MachOSigner, MachoTarget, UniversalBinaryBuilder, cryptography::InMemoryPrivateKey,
+        macho_builder::MachOBuilder, path_is_macho, universal_slices,
+    };
+    use goblin::mach::{
+        Mach,
+        cputype::{CPU_TYPE_ARM64, CPU_TYPE_X86_64},
+        header::{MH_DYLIB, MH_EXECUTE},
+    };
+
+    const FAT64_MAGIC: [u8; 4] = [0xca, 0xfe, 0xba, 0xbf];
+
+    // Widen a small, genuine FAT32 test fixture's architecture records.
+    // The existing 16 KiB first-slice alignment leaves room for FAT64.
+    fn force_fat64(mut data: Vec<u8>) -> Result<Vec<u8>> {
+        let Mach::Fat(fat) = Mach::parse(&data)? else {
+            anyhow::bail!("Expected FAT32 test input");
+        };
+        let arches = fat.arches()?;
+        let mut header = FAT64_MAGIC.to_vec();
+        header.extend_from_slice(&(arches.len() as u32).to_be_bytes());
+        for arch in &arches {
+            header.extend_from_slice(&arch.cputype.to_be_bytes());
+            header.extend_from_slice(&arch.cpusubtype.to_be_bytes());
+            header.extend_from_slice(&u64::from(arch.offset).to_be_bytes());
+            header.extend_from_slice(&u64::from(arch.size).to_be_bytes());
+            header.extend_from_slice(&arch.align.to_be_bytes());
+            header.extend_from_slice(&0u32.to_be_bytes());
+        }
+        assert!(
+            arches
+                .iter()
+                .all(|arch| arch.offset as usize >= header.len())
+        );
+        data[..header.len()].copy_from_slice(&header);
+        Ok(data)
+    }
+
+    fn binary(universal: bool, platform: Platform, file_type: u32) -> Result<Vec<u8>> {
+        let target = || MachoTarget {
+            platform,
+            minimum_os_version: "13.0.0".parse().unwrap(),
+            sdk_version: "14.0.0".parse().unwrap(),
+        };
+        let intel = MachOBuilder::new_x86_64(file_type)
+            .macho_target(target())
+            .write_macho()?;
+        if !universal {
+            return Ok(intel);
+        }
+        let arm = MachOBuilder::new_aarch64(file_type)
+            .macho_target(target())
+            .write_macho()?;
+        let mut builder = UniversalBinaryBuilder::default();
+        builder.add_binary(&intel)?;
+        builder.add_binary(&arm)?;
+        let mut data = Vec::new();
+        builder.write(&mut data)?;
+        Ok(data)
+    }
+
+    fn app(path: &Path, binary: &[u8]) -> Result<()> {
+        let contents = path.join("Contents");
+        fs::create_dir_all(contents.join("Resources"))?;
+        fs::create_dir_all(contents.join("MacOS"))?;
+        let info = Dictionary::from_iter([
+            ("CFBundleIdentifier", Value::from("example.Test")),
+            ("CFBundleExecutable", Value::from("Test")),
+            ("CFBundleName", Value::from("Test")),
+            ("CFBundlePackageType", Value::from("APPL")),
+        ]);
+        Value::Dictionary(info).to_file_xml(contents.join("Info.plist"))?;
+        fs::write(contents.join("MacOS/Test"), binary)?;
+        fs::write(contents.join("Resources/hello.txt"), b"hello")?;
+        Ok(())
+    }
+
+    #[test]
+    fn macos_fat64_signs_and_verifies_nested_universal_code() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Test.app");
+        let fat32 = binary(true, Platform::MacOs, MH_EXECUTE)?;
+        let fat64 = force_fat64(fat32.clone())?;
+        let original_slices = universal_slices(&fat32)?.unwrap();
+        let slices = universal_slices(&fat64)?.unwrap();
+        assert_eq!(slices, original_slices);
+        assert_eq!(
+            slices.iter().map(|slice| slice.cputype).collect::<Vec<_>>(),
+            vec![CPU_TYPE_X86_64, CPU_TYPE_ARM64]
+        );
+        let mut builder = UniversalBinaryBuilder::default();
+        assert_eq!(builder.add_binary(&fat64)?, 2);
+        let mut rebuilt = Vec::new();
+        builder.write(&mut rebuilt)?;
+        assert_eq!(rebuilt, fat64);
+        app(&path, &fat64)?;
+        let frameworks = path.join("Contents/Frameworks");
+        fs::create_dir(&frameworks)?;
+        let dylib = frameworks.join("libTest.dylib");
+        fs::write(
+            &dylib,
+            force_fat64(binary(true, Platform::MacOs, MH_DYLIB)?)?,
+        )?;
+        assert!(path_is_macho(&dylib)?);
+        sign_macos_app(&path, &MacSigningOptions::default())?;
+        verify_macos_app(&path)?;
+        for file in [path.join("Contents/MacOS/Test"), dylib] {
+            let data = fs::read(file)?;
+            assert_eq!(data[..4], FAT64_MAGIC);
+            let mach = MachFile::parse(&data)?;
+            assert_eq!(mach.iter_macho().count(), 2);
+            for slice in mach.iter_macho() {
+                assert!(
+                    slice
+                        .code_signature()?
+                        .unwrap()
+                        .code_directory()?
+                        .unwrap()
+                        .flags
+                        .contains(CodeSignatureFlags::ADHOC)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn universal_slice_parser_rejects_bad_fat64_records_and_selects_archives() -> Result<()> {
+        let fat64 = force_fat64(binary(true, Platform::MacOs, MH_EXECUTE)?)?;
+        // FAT64 records consist of 8-byte cpu metadata, 64-bit offset and
+        // size, then 32-bit alignment and 32-bit reserved values.
+        let first = 8;
+        let second = first + 32;
+        let first_offset = u64::from_be_bytes(fat64[first + 8..first + 16].try_into().unwrap());
+        for (start, bytes) in [
+            (first + 8, u64::MAX.to_be_bytes().to_vec()),
+            (first + 8, 1u64.to_be_bytes().to_vec()),
+            (first + 8, (first_offset + 1).to_be_bytes().to_vec()),
+            (first + 16, 0u64.to_be_bytes().to_vec()),
+            (first + 16, u64::MAX.to_be_bytes().to_vec()),
+            (first + 24, 64u32.to_be_bytes().to_vec()),
+            (first + 28, 1u32.to_be_bytes().to_vec()),
+            (second + 8, first_offset.to_be_bytes().to_vec()),
+            (second, fat64[first..first + 8].to_vec()),
+        ] {
+            let mut damaged = fat64.clone();
+            damaged[start..start + bytes.len()].copy_from_slice(&bytes);
+            assert!(
+                universal_slices(&damaged).is_err(),
+                "accepted damaged record at {start}"
+            );
+        }
+        assert!(universal_slices(&fat64[..7]).is_err());
+        assert!(universal_slices(&fat64[..second + 31]).is_err());
+        assert!(universal_slices(&binary(false, Platform::MacOs, MH_EXECUTE)?)?.is_none());
+
+        // An empty ar archive is valid. Its bytes and outer architecture
+        // metadata must remain selectable even though archives cannot be signed.
+        let mut mixed = fat64;
+        let archive = b"!<arch>\n";
+        mixed[first + 16..first + 24].copy_from_slice(&(archive.len() as u64).to_be_bytes());
+        let offset = first_offset as usize;
+        mixed[offset..offset + archive.len()].copy_from_slice(archive);
+        let slices = universal_slices(&mixed)?.unwrap();
+        assert_eq!(slices[0].cputype, CPU_TYPE_X86_64);
+        assert_eq!(slices[0].data, archive);
+        assert_eq!(slices[1].cputype, CPU_TYPE_ARM64);
+        let mach = MachFile::parse(&mixed)?;
+        assert!(mach.has_archive_slices());
+        assert_eq!(mach.iter_macho().next().unwrap().index, Some(1));
+        assert!(MachOSigner::new(&mixed).is_err());
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Mixed.app");
+        app(&path, &mixed)?;
+        assert!(sign_macos_app(&path, &MacSigningOptions::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn macos_adhoc_universal_nested_and_resources() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Test.app");
+        let data = binary(true, Platform::MacOs, MH_EXECUTE)?;
+        app(&path, &data)?;
+        app(&path.join("Contents/Helpers/Helper.app"), &data)?;
+        let dylib = binary(true, Platform::MacOs, MH_DYLIB)?;
+        fs::create_dir_all(path.join("Contents/Frameworks"))?;
+        fs::write(path.join("Contents/Frameworks/libTest.dylib"), &dylib)?;
+        let entitlements = dir.path().join("App.entitlements");
+        let dictionary =
+            Dictionary::from_iter([("com.apple.security.app-sandbox", Value::from(true))]);
+        Value::Dictionary(dictionary.clone()).to_file_xml(&entitlements)?;
+        let nested_dictionary =
+            Dictionary::from_iter([("com.apple.security.network.client", Value::from(true))]);
+        let nested_executable = PathBuf::from("Contents/Helpers/Helper.app/Contents/MacOS/Test");
+        let restricted = Dictionary::from_iter([(
+            "keychain-access-groups",
+            Value::Array(vec![Value::from("example.group")]),
+        )]);
+        assert!(
+            sign_macos_app(
+                &path,
+                &MacSigningOptions {
+                    nested_entitlements: BTreeMap::from([(nested_executable.clone(), restricted)]),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        sign_macos_app(
+            &path,
+            &MacSigningOptions {
+                entitlements: Some(&entitlements),
+                nested_entitlements: BTreeMap::from([(
+                    nested_executable.clone(),
+                    nested_dictionary.clone(),
+                )]),
+                hardened_runtime: true,
+                ..Default::default()
+            },
+        )?;
+        let data = fs::read(path.join("Contents/MacOS/Test"))?;
+        let slices = MachFile::parse(&data)?;
+        assert_eq!(slices.iter_macho().count(), 2);
+        for slice in slices.iter_macho() {
+            let sig = slice.code_signature()?.unwrap();
+            assert!(
+                sig.code_directory()?
+                    .unwrap()
+                    .flags
+                    .contains(CodeSignatureFlags::ADHOC | CodeSignatureFlags::RUNTIME)
+            );
+            assert_eq!(
+                Value::from_reader_xml(sig.entitlements()?.unwrap().to_string().as_bytes())?
+                    .into_dictionary(),
+                Some(dictionary.clone())
+            );
+        }
+        let helper_data = fs::read(path.join(nested_executable))?;
+        for slice in MachFile::parse(&helper_data)?.iter_macho() {
+            let sig = slice.code_signature()?.unwrap();
+            assert!(
+                sig.code_directory()?
+                    .unwrap()
+                    .flags
+                    .contains(CodeSignatureFlags::ADHOC | CodeSignatureFlags::RUNTIME)
+            );
+            assert_eq!(
+                Value::from_reader_xml(sig.entitlements()?.unwrap().to_string().as_bytes())?
+                    .into_dictionary(),
+                Some(nested_dictionary.clone())
+            );
+        }
+        verify_macos_app(&path)?;
+        let added = path.join("Contents/Resources/added.txt");
+        fs::write(&added, b"unsigned")?;
+        assert!(verify_macos_app(&path).is_err());
+        fs::remove_file(added)?;
+        fs::write(
+            path.join("Contents/Helpers/Helper.app/Contents/Resources/hello.txt"),
+            b"changed",
+        )?;
+        assert!(verify_macos_app(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn macos_local_certificate_and_invalid_inputs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Test.app");
+        app(&path, &binary(false, Platform::MacOs, MH_EXECUTE)?)?;
+        let mut params = rcgen::CertificateParams::new(vec![]);
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::CodeSigning];
+        let cert = rcgen::Certificate::from_params(params)?;
+        let mut identity = CertificateIdentity {
+            cert: Some(x509_certificate::CapturedX509Certificate::from_der(
+                cert.serialize_der()?,
+            )?),
+            key: Some(Box::new(InMemoryPrivateKey::from_pkcs8_der(
+                &cert.serialize_private_key_der(),
+            )?)),
+        };
+        let invalid = dir.path().join("invalid.provisionprofile");
+        fs::write(&invalid, b"unsigned invalid profile")?;
+        let options = MacSigningOptions {
+            identity: Some(&identity),
+            provisioning_profile: Some(&invalid),
+            ..Default::default()
+        };
+        assert!(sign_macos_app(&path, &options).is_err());
+        sign_macos_app(
+            &path,
+            &MacSigningOptions {
+                identity: Some(&identity),
+                ..Default::default()
+            },
+        )?;
+        verify_macos_app(&path)?;
+        identity.key = None;
+        assert!(
+            sign_macos_app(
+                &path,
+                &MacSigningOptions {
+                    identity: Some(&identity),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        let incompatible = dir.path().join("Phone.app");
+        app(&incompatible, &binary(false, Platform::IOs, MH_EXECUTE)?)?;
+        assert!(sign_macos_app(&incompatible, &MacSigningOptions::default()).is_err());
+        Ok(())
+    }
+}

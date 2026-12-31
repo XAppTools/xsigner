@@ -1,4 +1,4 @@
-//! Signing and provisioning for iOS packages.
+//! Signing and provisioning for Apple applications.
 #[cfg(not(any(windows, target_os = "linux")))]
 compile_error!("XApp Signer supports Windows and Linux hosts only.");
 
@@ -10,6 +10,7 @@ mod cgbi;
 pub mod developer;
 mod device;
 mod macho;
+mod macos;
 mod options;
 mod package;
 mod provision;
@@ -18,11 +19,12 @@ mod signing;
 mod tweak;
 
 pub use bundle::{Bundle, BundleType, PlistInfoTrait, copy_dir_recursively};
-pub use certificate::CertificateIdentity;
+pub use certificate::{CertificateIdentity, DevelopmentKey};
 pub use device::Device;
 pub use macho::{MachO, MachOExt};
+pub use macos::{MacSigningOptions, sign_macos_app, verify_macos_app};
 pub use options::{SignerMode, SignerOptions};
-pub use package::Package;
+pub use package::{Package, archive_macos_app};
 pub use provision::MobileProvision;
 pub use signer::Signer;
 pub use signing::SigningError;

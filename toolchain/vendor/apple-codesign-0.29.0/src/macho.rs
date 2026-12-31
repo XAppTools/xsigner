@@ -14,7 +14,10 @@ data.
 
 use {
     crate::{
-        cryptography::DigestType, embedded_signature::EmbeddedSignature, error::AppleCodesignError,
+        cryptography::DigestType,
+        embedded_signature::EmbeddedSignature,
+        error::AppleCodesignError,
+        macho_universal::{universal_slices, validate_slice_header},
     },
     goblin::mach::{
         constants::{SEG_LINKEDIT, SEG_TEXT},
@@ -24,7 +27,7 @@ use {
         },
         parse_magic_and_ctx,
         segment::Segment,
-        Mach, MachO, SingleArch,
+        MachO,
     },
     rayon::prelude::*,
     scroll::Pread,
@@ -598,40 +601,45 @@ pub struct MachFile<'a> {
     data: &'a [u8],
 
     machos: Vec<MachOBinary<'a>>,
+    has_archive_slices: bool,
 }
 
 impl<'a> MachFile<'a> {
     /// Construct an instance from data.
     pub fn parse(data: &'a [u8]) -> Result<Self, AppleCodesignError> {
-        let mach = Mach::parse(data)?;
-
-        let machos = match mach {
-            Mach::Binary(macho) => vec![MachOBinary {
-                index: None,
-                macho,
-                data,
-            }],
-            Mach::Fat(multiarch) => {
-                let mut machos = vec![];
-
-                for (index, arch) in multiarch.arches()?.into_iter().enumerate() {
-                    let macho = match multiarch.get(index)? {
-                        SingleArch::MachO(m) => m,
-                        SingleArch::Archive(_) => continue,
-                    };
-
+        let mut has_archive_slices = false;
+        let machos = match universal_slices(data)? {
+            Some(slices) => {
+                let mut machos = Vec::with_capacity(slices.len());
+                for (index, slice) in slices.into_iter().enumerate() {
+                    if slice.data.starts_with(goblin::archive::MAGIC) {
+                        goblin::archive::Archive::parse(slice.data)?;
+                        has_archive_slices = true;
+                        continue;
+                    }
+                    let macho = MachO::parse(slice.data, 0)?;
+                    validate_slice_header(&slice, &macho)?;
                     machos.push(MachOBinary {
                         index: Some(index),
                         macho,
-                        data: arch.slice(data),
+                        data: slice.data,
                     });
                 }
-
                 machos
             }
+            None => vec![MachOBinary::parse(data)?],
         };
 
-        Ok(Self { data, machos })
+        Ok(Self {
+            data,
+            machos,
+            has_archive_slices,
+        })
+    }
+
+    /// Whether this file contains archive entries that cannot be code signed.
+    pub fn has_archive_slices(&self) -> bool {
+        self.has_archive_slices
     }
 
     /// Whether this Mach-O data has multiple architectures.

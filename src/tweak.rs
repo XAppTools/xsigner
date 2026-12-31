@@ -175,43 +175,34 @@ impl Tweak {
     }
 
     async fn scan_directory(&self, dir: &Path) -> Result<(), Error> {
-        use futures::future::BoxFuture;
+        let mut entries = tokio::fs::read_dir(dir).await?;
 
-        fn scan_recursive<'a>(tweak: &'a Tweak, dir: &'a Path) -> BoxFuture<'a, Result<(), Error>> {
-            Box::pin(async move {
-                let mut entries = tokio::fs::read_dir(dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            let metadata = tokio::fs::symlink_metadata(&path).await?;
 
-                while let Some(entry) = entries.next_entry().await? {
-                    let path = entry.path();
-                    let metadata = tokio::fs::symlink_metadata(&path).await?;
+            if metadata.is_symlink() {
+                continue;
+            }
 
-                    if metadata.is_symlink() {
-                        continue;
-                    }
-
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        if path.is_file() && name.ends_with(".dylib") {
-                            tweak.install_dylib(&path).await?;
-                        } else if path.is_dir() {
-                            if name.ends_with(".framework") {
-                                tweak.install_framework(&path).await?;
-                            } else if name.ends_with(".bundle") {
-                                tweak.install_bundle(&path).await?;
-                            } else if name.ends_with(".appex") {
-                                tweak.install_appex(&path).await?;
-                            } else {
-                                // Recursively scan subdirectories
-                                scan_recursive(tweak, &path).await?;
-                            }
-                        }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if path.is_file() && name.ends_with(".dylib") {
+                    self.install_dylib(&path).await?;
+                } else if path.is_dir() {
+                    if name.ends_with(".framework") {
+                        self.install_framework(&path).await?;
+                    } else if name.ends_with(".bundle") {
+                        self.install_bundle(&path).await?;
+                    } else if name.ends_with(".appex") {
+                        self.install_appex(&path).await?;
+                    } else {
+                        Box::pin(self.scan_directory(&path)).await?;
                     }
                 }
-
-                Ok(())
-            })
+            }
         }
 
-        scan_recursive(self, dir).await
+        Ok(())
     }
 
     async fn install_dylib(&self, dylib_path: &Path) -> Result<(), Error> {
@@ -322,5 +313,34 @@ impl Tweak {
             "@rpath/CydiaSubstrate.framework/CydiaSubstrate",
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn nested_tweak_packages_keep_their_contents_and_destinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let app = root.join("Host.app");
+    let nested = root.join("var/jb/Library/Application Support/Example");
+    let tweak = Tweak {
+        path: root.join("Example.deb"),
+        app_bundle: app.clone(),
+        stage_dir: root.to_owned(),
+    };
+    for package in ["Resources.bundle", "Widget.appex"] {
+        let path = nested.join(package);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("item"), package).unwrap();
+    }
+
+    tweak.scan_and_install(root).await.unwrap();
+
+    for path in ["Resources.bundle", "PlugIns/Widget.appex"] {
+        let package = app.join(path);
+        assert_eq!(
+            std::fs::read_to_string(package.join("item")).unwrap(),
+            package.file_name().unwrap().to_str().unwrap()
+        );
     }
 }

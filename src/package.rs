@@ -7,6 +7,118 @@ use uuid::Uuid;
 use zip::ZipArchive;
 use zip::write::FileOptions;
 
+/// Publish a ZIP containing a staged macOS application with portable Unix permissions and links.
+/// The application must be staged on a filesystem that supports any links it contains.
+pub fn archive_macos_app(app: &Path, destination: &Path) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use std::io::{BufRead, BufReader};
+    use std::path::Component;
+    use zip::write::SimpleFileOptions;
+
+    ensure!(
+        app.extension().is_some_and(|ext| ext == "app")
+            && app.symlink_metadata()?.file_type().is_dir(),
+        "Select a macOS application directory"
+    );
+    ensure!(
+        destination
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip")),
+        "Select a .zip destination"
+    );
+    ensure!(
+        !destination.try_exists()?,
+        "Archive destination already exists: {}",
+        destination.display()
+    );
+    let root = app.canonicalize()?;
+    ensure!(
+        root.join("Contents/Info.plist").is_file(),
+        "Missing macOS Contents/Info.plist"
+    );
+    let destination = std::path::absolute(destination)?;
+    let parent = destination
+        .parent()
+        .context("Missing archive destination directory")?
+        .canonicalize()?;
+    ensure!(
+        !parent.starts_with(&root),
+        "Archive destination must be outside the application bundle"
+    );
+    let prefix = root.parent().context("Missing bundle parent")?;
+    let archive_name = |path: &Path| -> anyhow::Result<String> {
+        let relative = path.strip_prefix(prefix)?;
+        let mut parts = Vec::new();
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                anyhow::bail!("Invalid archive path {}", relative.display());
+            };
+            let name = name
+                .to_str()
+                .context("Archive entry name is not valid UTF-8")?;
+            ensure!(
+                !name.contains(['\\', ':']),
+                "Invalid archive entry name: {name}"
+            );
+            parts.push(name);
+        }
+        Ok(parts.join("/"))
+    };
+    let entries = crate::bundle::desktop_entries(&root)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(&parent)?;
+    {
+        let mut zip = zip::ZipWriter::new(temporary.as_file_mut()).set_auto_large_file();
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        zip.add_directory(archive_name(&root)?, options.unix_permissions(0o755))?;
+        for (path, ty) in entries {
+            let name = archive_name(&path)?;
+            if ty.is_symlink() {
+                let target = fs::read_link(&path)?;
+                let target = target
+                    .to_str()
+                    .context("Symbolic link target is not valid UTF-8")?;
+                #[cfg(unix)]
+                ensure!(
+                    !target.contains('\\'),
+                    "Invalid symbolic link target at {}",
+                    path.display()
+                );
+                ensure!(
+                    !target.contains(':'),
+                    "Invalid symbolic link target at {}",
+                    path.display()
+                );
+                zip.add_symlink(
+                    name,
+                    target.replace('\\', "/"),
+                    options.unix_permissions(0o777),
+                )?;
+            } else if ty.is_dir() {
+                zip.add_directory(name, options.unix_permissions(0o755))?;
+            } else {
+                let mut file = BufReader::new(fs::File::open(&path)?);
+                let executable = file
+                    .fill_buf()?
+                    .first_chunk::<4>()
+                    .is_some_and(|magic| crate::bundle::desktop_macho_magic(*magic));
+                #[cfg(unix)]
+                let executable = {
+                    use std::os::unix::fs::PermissionsExt;
+                    executable || file.get_ref().metadata()?.permissions().mode() & 0o111 != 0
+                };
+                let mode = if executable { 0o755 } else { 0o644 };
+                zip.start_file(name, options.unix_permissions(mode))?;
+                std::io::copy(&mut file, &mut zip)?;
+            }
+        }
+        zip.finish()?;
+    }
+    temporary.as_file().sync_all()?;
+    temporary.persist_noclobber(destination)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct Package {
     package_file: PathBuf,
@@ -274,5 +386,98 @@ impl PlistInfoTrait for Package {
             .get(key)
             .and_then(plist::Value::as_string)
             .map(str::to_owned))
+    }
+}
+
+#[cfg(test)]
+mod desktop_archive_tests {
+    use super::*;
+
+    fn app(root: &Path) -> anyhow::Result<PathBuf> {
+        use apple_codesign::macho_builder::MachOBuilder;
+        let app = root.join("Demo.app");
+        fs::create_dir_all(app.join("Contents/MacOS"))?;
+        fs::create_dir_all(app.join("Contents/Resources"))?;
+        plist::Value::Dictionary(Dictionary::from_iter([
+            ("CFBundleIdentifier", plist::Value::from("example.Demo")),
+            ("CFBundleExecutable", plist::Value::from("Demo")),
+        ]))
+        .to_file_xml(app.join("Contents/Info.plist"))?;
+        let executable =
+            MachOBuilder::new_x86_64(goblin::mach::header::MH_EXECUTE).write_macho()?;
+        fs::write(app.join("Contents/MacOS/Demo"), executable)?;
+        fs::write(app.join("Contents/Resources/readme.txt"), b"resource")?;
+        Ok(app)
+    }
+
+    #[test]
+    fn archive_macos_bundle_preserves_modes_and_never_replaces_output() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = app(dir.path())?;
+        let output = dir.path().join("Desktop.zip");
+        archive_macos_app(&app, &output)?;
+        let original = fs::read(&output)?;
+        assert!(archive_macos_app(&app, &output).is_err());
+        assert_eq!(fs::read(&output)?, original);
+        assert!(archive_macos_app(&app, &app.join("invalid.zip")).is_err());
+        let mut archive = ZipArchive::new(std::io::Cursor::new(original))?;
+        assert_eq!(
+            archive.by_name("Demo.app/")?.unix_mode().unwrap() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            archive
+                .by_name("Demo.app/Contents/MacOS/Demo")?
+                .unix_mode()
+                .unwrap()
+                & 0o777,
+            0o755
+        );
+        let mut entry = archive.by_name("Demo.app/Contents/Resources/readme.txt")?;
+        assert_eq!(entry.unix_mode().unwrap() & 0o777, 0o644);
+        let mut data = String::new();
+        entry.read_to_string(&mut data)?;
+        assert_eq!(data, "resource");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_macos_bundle_round_trips_framework_symlinks() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir()?;
+        let app = app(dir.path())?;
+        let framework = app.join("Contents/Frameworks/Demo.framework");
+        fs::create_dir_all(framework.join("Versions/A"))?;
+        fs::write(framework.join("Versions/A/Demo"), b"framework")?;
+        symlink("A", framework.join("Versions/Current"))?;
+        symlink("Versions/Current/Demo", framework.join("Demo"))?;
+        let output = dir.path().join("Desktop.zip");
+        archive_macos_app(&app, &output)?;
+        let mut archive = ZipArchive::new(fs::File::open(output)?)?;
+        {
+            let mut entry = archive.by_name("Demo.app/Contents/Frameworks/Demo.framework/Demo")?;
+            assert!(entry.is_symlink());
+            let mut target = String::new();
+            entry.read_to_string(&mut target)?;
+            assert_eq!(target, "Versions/Current/Demo");
+        }
+        let unpacked = dir.path().join("unpacked");
+        archive.extract(&unpacked)?;
+        let unpacked_framework = unpacked.join("Demo.app/Contents/Frameworks/Demo.framework");
+        assert_eq!(
+            fs::read_link(unpacked_framework.join("Versions/Current"))?,
+            Path::new("A")
+        );
+        assert_eq!(
+            fs::read_link(unpacked_framework.join("Demo"))?,
+            Path::new("Versions/Current/Demo")
+        );
+        assert_eq!(fs::read(unpacked_framework.join("Demo"))?, b"framework");
+        let invalid = dir.path().join("Invalid.zip");
+        symlink(dir.path(), framework.join("escape"))?;
+        assert!(archive_macos_app(&app, &invalid).is_err());
+        assert!(!invalid.exists());
+        Ok(())
     }
 }

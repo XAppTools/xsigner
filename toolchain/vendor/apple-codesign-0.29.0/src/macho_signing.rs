@@ -19,7 +19,7 @@ use {
         entitlements::plist_to_executable_segment_flags,
         error::AppleCodesignError,
         macho::{semver_to_macho_target_version, MachFile, MachOBinary},
-        macho_universal::create_universal_macho,
+        macho_universal::{create_universal_macho_with_format, is_fat64},
         policy::derive_designated_requirements,
         signing_settings::{DesignatedRequirementMode, SettingsScope, SigningSettings},
     },
@@ -313,6 +313,7 @@ pub fn write_macho_file(
 pub struct MachOSigner<'data> {
     /// Parsed Mach-O binaries.
     machos: Vec<MachOBinary<'data>>,
+    force_fat64: bool,
 }
 
 impl<'data> MachOSigner<'data> {
@@ -321,9 +322,23 @@ impl<'data> MachOSigner<'data> {
     /// The data will be parsed as a Mach-O binary (either single arch or fat/universal)
     /// and validated that we are capable of signing it.
     pub fn new(macho_data: &'data [u8]) -> Result<Self, AppleCodesignError> {
-        let machos = MachFile::parse(macho_data)?.into_iter().collect::<Vec<_>>();
+        let mach = MachFile::parse(macho_data)?;
+        if mach.has_archive_slices() {
+            return Err(AppleCodesignError::InvalidBinary(
+                "cannot sign archive slices in a universal Mach-O".into(),
+            ));
+        }
+        let machos = mach.into_iter().collect::<Vec<_>>();
+        if machos.is_empty() {
+            return Err(AppleCodesignError::InvalidBinary(
+                "no Mach-O slices to sign".into(),
+            ));
+        }
 
-        Ok(Self { machos })
+        Ok(Self {
+            machos,
+            force_fat64: is_fat64(macho_data),
+        })
     }
 
     /// Write signed Mach-O data to the given writer using signing settings.
@@ -379,8 +394,12 @@ impl<'data> MachOSigner<'data> {
             })
             .collect::<Result<Vec<_>, AppleCodesignError>>()?;
 
-        if binaries.len() > 1 {
-            create_universal_macho(writer, binaries.iter().map(|x| x.as_slice()))?;
+        if binaries.len() > 1 || self.force_fat64 {
+            create_universal_macho_with_format(
+                writer,
+                binaries.iter().map(|x| x.as_slice()),
+                self.force_fat64,
+            )?;
         } else {
             writer.write_all(&binaries[0])?;
         }

@@ -22,6 +22,7 @@ fn token_fields() -> plist::Dictionary {
     fields
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn developer_token_uses_the_request_client_without_changing_provider_state() {
     use crate::auth::{GSA_ENDPOINT, LoginState, XCODE_AUTH};
@@ -71,6 +72,7 @@ async fn developer_token_uses_the_request_client_without_changing_provider_state
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn incomplete_session_stops_before_requesting_a_developer_token() {
     let mut account = Account::new_with_anisette(super::local_test_data()).unwrap();

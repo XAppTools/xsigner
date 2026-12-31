@@ -271,10 +271,10 @@ fn verify_macho_internal(
     };
 
     match signature.signature_data() {
-        Ok(Some(cms_blob)) => {
+        Ok(Some(cms_blob)) if !cms_blob.is_empty() => {
             problems.extend(verify_cms_signature(cms_blob, context.clone()));
         }
-        Ok(None) => problems.push(VerificationProblem {
+        Ok(_) => problems.push(VerificationProblem {
             context: context.clone(),
             problem: VerificationProblemType::NoCryptographicSignature,
         }),

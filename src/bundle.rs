@@ -221,6 +221,73 @@ pub(crate) fn is_macho_magic(magic: [u8; 4]) -> bool {
         || matches!(le, MH_MAGIC | MH_MAGIC_64 | FAT_MAGIC)
 }
 
+pub(crate) fn desktop_macho_magic(magic: [u8; 4]) -> bool {
+    // FAT_MAGIC_64 in LLVM's BinaryFormat/MachO.h.
+    const FAT_MAGIC_64: u32 = 0xCAFE_BABF;
+    is_macho_magic(magic) || u32::from_be_bytes(magic) == FAT_MAGIC_64
+}
+
+/// Enumerate a canonical staged desktop bundle without following its symbolic links.
+pub(crate) fn desktop_entries(root: &Path) -> anyhow::Result<Vec<(PathBuf, fs::FileType)>> {
+    use anyhow::ensure;
+    use std::path::Component;
+
+    fn visit(
+        root: &Path,
+        dir: &Path,
+        entries: &mut Vec<(PathBuf, fs::FileType)>,
+    ) -> anyhow::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let ty = entry.file_type()?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                // FILE_ATTRIBUTE_REPARSE_POINT in WinNT.h. Do not follow junctions
+                // or other reparse points as ordinary bundle directories.
+                const REPARSE_POINT: u32 = 0x400;
+                ensure!(
+                    ty.is_symlink()
+                        || fs::symlink_metadata(&path)?.file_attributes() & REPARSE_POINT == 0,
+                    "Unsupported bundle reparse point {}",
+                    path.display()
+                );
+            }
+            if ty.is_symlink() {
+                let target = fs::read_link(&path)?;
+                let mut depth = dir.strip_prefix(root)?.components().count();
+                for component in target.components() {
+                    match component {
+                        Component::Normal(_) => depth += 1,
+                        Component::CurDir => (),
+                        Component::ParentDir if depth > 0 => depth -= 1,
+                        _ => anyhow::bail!(
+                            "Bundle symlink escapes the application: {}",
+                            path.display()
+                        ),
+                    }
+                }
+                ensure!(
+                    path.canonicalize()?.starts_with(root),
+                    "Bundle symlink escapes the application: {}",
+                    path.display()
+                );
+            } else if ty.is_dir() {
+                visit(root, &path, entries)?;
+            } else {
+                ensure!(ty.is_file(), "Unsupported bundle entry {}", path.display());
+            }
+            entries.push((path, ty));
+        }
+        Ok(())
+    }
+    let mut entries = Vec::new();
+    visit(root, root, &mut entries)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BundleType {
     App,
