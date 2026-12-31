@@ -1124,6 +1124,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("Test.app");
         app(&path, &binary(false, Platform::MacOs, MH_EXECUTE)?)?;
+        app(
+            &path.join("Contents/Helpers/Helper.app"),
+            &binary(false, Platform::MacOs, MH_EXECUTE)?,
+        )?;
         let mut params = rcgen::CertificateParams::new(vec![]);
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::CodeSigning];
         let cert = rcgen::Certificate::from_params(params)?;
@@ -1152,6 +1156,21 @@ mod tests {
         )?;
         verify_macos_app(&path)?;
         let expected = identity.cert.as_ref().unwrap();
+        let mut digest = x509_certificate::DigestAlgorithm::Sha1.digester();
+        digest.update(expected.constructed_data());
+        let fingerprint = hex::encode(digest.finish().as_ref());
+        let resources = Value::from_file(path.join("Contents/_CodeSignature/CodeResources"))?;
+        let requirement = resources.as_dictionary().unwrap()["files2"]
+            .as_dictionary()
+            .unwrap()["Helpers/Helper.app"]
+            .as_dictionary()
+            .unwrap()["requirement"]
+            .as_string()
+            .unwrap();
+        assert!(
+            requirement.contains(&format!("certificate root = H\"{fingerprint}\"")),
+            "Nested code requirement does not pin the original certificate: {requirement}"
+        );
         let signed_binary = fs::read(path.join("Contents/MacOS/Test"))?;
         for slice in MachFile::parse(&signed_binary)?.iter_macho() {
             let signature = slice.code_signature()?.unwrap();
@@ -1333,15 +1352,35 @@ mod tests {
         ca_params
             .distinguished_name
             .push(rcgen::DnType::CommonName, "Local Test CA");
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationName, "Local Test Organization");
         let ca = rcgen::Certificate::from_params(ca_params)?;
         let mut leaf_params = rcgen::CertificateParams::new(vec![]);
         leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::CodeSigning];
         leaf_params
             .distinguished_name
             .push(rcgen::DnType::CommonName, "Local Test Leaf");
+        leaf_params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationName, "Local Test Organization");
         let leaf = rcgen::Certificate::from_params(leaf_params)?;
         let root = CapturedX509Certificate::from_der(ca.serialize_der()?)?;
         let leaf_der = CapturedX509Certificate::from_der(leaf.serialize_der_with_signer(&ca)?)?;
+        let mut root_digest = x509_certificate::DigestAlgorithm::Sha1.digester();
+        root_digest.update(root.constructed_data());
+        assert_eq!(
+            apple_codesign::derive_designated_requirements(
+                &leaf_der,
+                std::slice::from_ref(&root),
+                None
+            )?
+            .to_string(),
+            format!(
+                "certificate root = H\"{}\"",
+                hex::encode(root_digest.finish().as_ref())
+            )
+        );
         let identity = CertificateIdentity {
             cert: Some(leaf_der.clone()),
             key: Some(Box::new(InMemoryPrivateKey::from_pkcs8_der(

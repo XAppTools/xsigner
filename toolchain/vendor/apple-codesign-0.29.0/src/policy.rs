@@ -356,16 +356,23 @@ pub fn non_apple_signed_expression(
         }
     }
 
+    let pinned_certificate = if pin_index == 0 {
+        signing_cert
+    } else {
+        &chain[pin_index as usize - 1]
+    };
+
     // If the entire chain is signed by the same Organization, use the
     // special cert index value to pin the root cert.
     if pin_index as usize == chain.len() {
         pin_index = -1;
     }
 
-    let digest = signing_cert
-        .fingerprint(x509_certificate::DigestAlgorithm::Sha1)?
-        .as_ref()
-        .to_vec();
+    // Hash the same original DER that is embedded in the CMS certificate set.
+    // Re-encoding ECDSA AlgorithmIdentifier fields can change the fingerprint.
+    let mut digest = x509_certificate::DigestAlgorithm::Sha1.digester();
+    digest.update(pinned_certificate.constructed_data());
+    let digest = digest.finish().as_ref().to_vec();
 
     Ok(CodeRequirementExpression::AnchorCertificateHash(
         pin_index,
