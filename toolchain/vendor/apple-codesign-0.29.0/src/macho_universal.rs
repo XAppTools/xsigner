@@ -202,6 +202,51 @@ impl UniversalBinaryBuilder {
 }
 
 fn thin_slice(data: &[u8]) -> Result<UniversalSlice<'_>, UniversalMachOError> {
+    if data.starts_with(goblin::archive::MAGIC) {
+        let archive = goblin::archive::Archive::parse(data)?;
+        let mut architecture = None;
+        for index in 0..archive.len() {
+            let member = archive
+                .get_at(index)
+                .ok_or_else(|| UniversalMachOError::Invalid("missing archive member".into()))?;
+            let name = member.extended_name();
+            let start = usize::try_from(member.offset).map_err(|_| {
+                UniversalMachOError::Invalid(format!("archive member {name} has an invalid offset"))
+            })?;
+            let bytes = start
+                .checked_add(member.size())
+                .and_then(|end| data.get(start..end))
+                .ok_or_else(|| {
+                    UniversalMachOError::Invalid(format!(
+                        "archive member {name} exceeds input bounds"
+                    ))
+                })?;
+            let object = MachO::parse(bytes, 0)?;
+            if object.header.filetype != goblin::mach::header::MH_OBJECT {
+                return Err(UniversalMachOError::Invalid(format!(
+                    "archive member {name} is not a Mach-O object"
+                )));
+            }
+            let current = (
+                object.header.cputype,
+                object.header.cpusubtype & !CPU_SUBTYPE_MASK,
+            );
+            if architecture.is_some_and(|previous| previous != current) {
+                return Err(UniversalMachOError::Invalid(format!(
+                    "archive member {name} has a different CPU architecture"
+                )));
+            }
+            architecture = Some(current);
+        }
+        let (cputype, cpusubtype) = architecture.ok_or_else(|| {
+            UniversalMachOError::Invalid("static archive has no Mach-O object members".into())
+        })?;
+        return Ok(UniversalSlice {
+            cputype,
+            cpusubtype,
+            data,
+        });
+    }
     let macho = MachO::parse(data, 0)?;
     Ok(UniversalSlice {
         cputype: macho.header.cputype,
@@ -210,7 +255,7 @@ fn thin_slice(data: &[u8]) -> Result<UniversalSlice<'_>, UniversalMachOError> {
     })
 }
 
-/// Create a universal Mach-O from existing thin Mach-O binaries.
+/// Create a universal Mach-O or static archive from existing thin inputs.
 /// Automatically use FAT64 if any slice size or offset cannot fit in FAT32.
 pub fn create_universal_macho<'a>(
     writer: &mut impl Write,
