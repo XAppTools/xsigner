@@ -585,6 +585,13 @@ impl<'a> Blob<'a> for CodeDirectoryBlob<'a> {
 }
 
 impl<'a> CodeDirectoryBlob<'a> {
+    /// Effective length of the signed image, using the 64-bit field when present.
+    pub fn signing_limit(&self) -> u64 {
+        self.code_limit_64
+            .filter(|&value| value != 0)
+            .unwrap_or(u64::from(self.code_limit))
+    }
+
     /// Obtain the mapping of slots to digests.
     pub fn slot_digests(&self) -> &BTreeMap<CodeSigningSlot, Digest<'a>> {
         &self.special_digests

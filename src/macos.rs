@@ -108,7 +108,13 @@ pub fn sign_macos_app(path: &Path, options: &MacSigningOptions<'_>) -> Result<()
                     );
                 }
                 if let Some(signature) = slice.code_signature()? {
-                    signature.all_code_directories()?;
+                    for (_, directory) in signature.all_code_directories()? {
+                        ensure!(
+                            directory.signing_limit() == slice.code_limit_binary_offset()?,
+                            "Invalid code directory signing limit in {}",
+                            file.display()
+                        );
+                    }
                 }
             }
             if file != &main_executable
@@ -618,6 +624,11 @@ fn verify_binary(file: &Path, is_main: bool) -> Result<()> {
             ensure!(adhoc, "Missing certificate signature in {}", file.display());
         }
         for (_, code_directory) in signature.all_code_directories()? {
+            ensure!(
+                code_directory.signing_limit() == slice.code_limit_binary_offset()?,
+                "Invalid code directory signing limit in {}",
+                file.display()
+            );
             let actual = slice.code_digests(
                 code_directory.digest_type,
                 code_directory.page_size as usize,
@@ -1271,8 +1282,10 @@ mod tests {
             (directory + 20, u32::MAX.to_be_bytes().to_vec()),
             (directory + 24, u32::MAX.to_be_bytes().to_vec()),
             (directory + 28, u32::MAX.to_be_bytes().to_vec()),
+            (directory + 32, 1u32.to_be_bytes().to_vec()),
             (directory + 36, vec![0]),
             (directory + 39, vec![u8::MAX]),
+            (directory + 56, u64::MAX.to_be_bytes().to_vec()),
         ] {
             let mut damaged = signed.clone();
             damaged[offset..offset + bytes.len()].copy_from_slice(&bytes);
