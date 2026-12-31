@@ -106,18 +106,31 @@ impl<'a> MachOBinary<'a> {
                 .linkedit_index_and_segment()
                 .ok_or(AppleCodesignError::MissingLinkedit)?;
 
-            let linkedit_segment_start_offset = linkedit.fileoff as usize;
-            let linkedit_segment_end_offset = linkedit_segment_start_offset + linkedit.data.len();
+            let invalid = || {
+                AppleCodesignError::InvalidBinary(
+                    "code signature extends outside __LINKEDIT".into(),
+                )
+            };
+            let linkedit_segment_start_offset =
+                usize::try_from(linkedit.fileoff).map_err(|_| invalid())?;
+            let linkedit_segment_end_offset = linkedit_segment_start_offset
+                .checked_add(linkedit.data.len())
+                .ok_or_else(invalid)?;
             let signature_file_start_offset = linkedit_data_command.dataoff as usize;
-            let signature_file_end_offset =
-                signature_file_start_offset + linkedit_data_command.datasize as usize;
-            let signature_segment_start_offset =
-                linkedit_data_command.dataoff as usize - linkedit.fileoff as usize;
-            let signature_segment_end_offset =
-                signature_segment_start_offset + linkedit_data_command.datasize as usize;
+            let signature_file_end_offset = signature_file_start_offset
+                .checked_add(linkedit_data_command.datasize as usize)
+                .ok_or_else(invalid)?;
+            let signature_segment_start_offset = signature_file_start_offset
+                .checked_sub(linkedit_segment_start_offset)
+                .ok_or_else(invalid)?;
+            let signature_segment_end_offset = signature_segment_start_offset
+                .checked_add(linkedit_data_command.datasize as usize)
+                .ok_or_else(invalid)?;
 
-            let signature_data =
-                &linkedit.data[signature_segment_start_offset..signature_segment_end_offset];
+            let signature_data = linkedit
+                .data
+                .get(signature_segment_start_offset..signature_segment_end_offset)
+                .ok_or_else(invalid)?;
 
             Ok(Some(MachOSignatureData {
                 linkedit_segment_index,
@@ -171,7 +184,7 @@ impl<'a> MachOBinary<'a> {
         let segment = self.linkedit_segment();
 
         if let (Some(segment), Some(command)) = (segment, self.code_signature_load_command()) {
-            Some((command.dataoff as u64 - segment.fileoff) as u32)
+            u32::try_from(u64::from(command.dataoff).checked_sub(segment.fileoff)?).ok()
         } else {
             None
         }
@@ -182,7 +195,7 @@ impl<'a> MachOBinary<'a> {
         let start_offset = self.code_signature_linkedit_start_offset()?;
 
         self.code_signature_load_command()
-            .map(|command| start_offset + command.datasize)
+            .and_then(|command| start_offset.checked_add(command.datasize))
     }
 
     /// Obtain Mach-O segments by file offset order.
@@ -204,10 +217,15 @@ impl<'a> MachOBinary<'a> {
     pub fn code_limit_binary_offset(&self) -> Result<u64, AppleCodesignError> {
         let last_segment = self.linkedit_segment_assert_last()?;
 
-        if let Some(offset) = self.code_signature_linkedit_start_offset() {
-            Ok(last_segment.fileoff + offset as u64)
+        if let Some(signature) = self.find_signature_data()? {
+            Ok(signature.signature_file_start_offset as u64)
         } else {
-            Ok(last_segment.fileoff + last_segment.data.len() as u64)
+            last_segment
+                .fileoff
+                .checked_add(last_segment.data.len() as u64)
+                .ok_or_else(|| {
+                    AppleCodesignError::InvalidBinary("__LINKEDIT offset overflow".into())
+                })
         }
     }
 
@@ -218,8 +236,10 @@ impl<'a> MachOBinary<'a> {
         let segment = self.linkedit_segment();
 
         if let Some(segment) = segment {
-            if let Some(offset) = self.code_signature_linkedit_start_offset() {
-                Some(&segment.data[0..offset as usize])
+            if self.code_signature_load_command().is_some() {
+                segment
+                    .data
+                    .get(..self.code_signature_linkedit_start_offset()? as usize)
             } else {
                 Some(segment.data)
             }
@@ -234,7 +254,11 @@ impl<'a> MachOBinary<'a> {
     pub fn digested_code_data(&self) -> Result<&[u8], AppleCodesignError> {
         let code_limit = self.code_limit_binary_offset()?;
 
-        Ok(&self.data[0..code_limit as _])
+        let code_limit = usize::try_from(code_limit)
+            .map_err(|_| AppleCodesignError::InvalidBinary("code limit overflow".into()))?;
+        self.data
+            .get(..code_limit)
+            .ok_or_else(|| AppleCodesignError::InvalidBinary("code extends outside Mach-O".into()))
     }
 
     /// Obtain the size in bytes of all code digests given a digest type and page size.
@@ -322,8 +346,8 @@ impl<'a> MachOBinary<'a> {
         //    the last load command and the first section to write a new load
         //    command for the signature.
 
-        if let Some(offset) = self.code_signature_linkedit_end_offset() {
-            if offset as usize == last_segment.data.len() {
+        if let Some(signature) = self.find_signature_data()? {
+            if signature.signature_segment_end_offset == last_segment.data.len() {
                 Ok(())
             } else {
                 Err(AppleCodesignError::DataAfterSignature)
@@ -350,8 +374,9 @@ impl<'a> MachOBinary<'a> {
             let load_commands_end_offset =
                 last_load_command.offset + last_load_command.command.cmdsize();
 
-            if first_section.0.offset as usize - load_commands_end_offset
-                >= SIZEOF_LINKEDIT_DATA_COMMAND
+            if (first_section.0.offset as usize)
+                .checked_sub(load_commands_end_offset)
+                .is_some_and(|room| room >= SIZEOF_LINKEDIT_DATA_COMMAND)
             {
                 Ok(())
             } else {

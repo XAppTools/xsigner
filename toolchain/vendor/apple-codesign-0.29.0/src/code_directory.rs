@@ -160,11 +160,26 @@ pub struct Scatter {
     spare: u64,
 }
 
-fn get_hashes(data: &[u8], offset: usize, count: usize, hash_size: usize) -> Vec<Digest<'_>> {
-    data[offset..offset + (count * hash_size)]
+fn get_hashes(
+    data: &[u8],
+    offset: usize,
+    count: usize,
+    hash_size: usize,
+) -> Result<Vec<Digest<'_>>, AppleCodesignError> {
+    let invalid =
+        || AppleCodesignError::InvalidBinary("invalid code directory digest bounds".into());
+    if hash_size == 0 {
+        return Err(invalid());
+    }
+    let end = offset
+        .checked_add(count.checked_mul(hash_size).ok_or_else(invalid)?)
+        .ok_or_else(invalid)?;
+    Ok(data
+        .get(offset..end)
+        .ok_or_else(invalid)?
         .chunks(hash_size)
         .map(|data| Digest { data: data.into() })
-        .collect()
+        .collect())
 }
 
 /// Represents a code directory blob entry.
@@ -240,6 +255,9 @@ impl<'a> Blob<'a> for CodeDirectoryBlob<'a> {
 
     fn from_blob_bytes(data: &'a [u8]) -> Result<Self, AppleCodesignError> {
         read_and_validate_blob_header(data, Self::magic(), "code directory blob")?;
+        let invalid = || AppleCodesignError::InvalidBinary("invalid code directory bounds".into());
+        let length = data.pread_with::<u32>(4, scroll::BE)? as usize;
+        let data = data.get(..length).ok_or_else(invalid)?;
 
         let offset = &mut 8;
 
@@ -257,7 +275,9 @@ impl<'a> Blob<'a> for CodeDirectoryBlob<'a> {
         let digest_type = data.gread_with::<u8>(offset, scroll::BE)?.into();
         let platform = data.gread_with(offset, scroll::BE)?;
         let page_size = data.gread_with::<u8>(offset, scroll::BE)?;
-        let page_size = 2u32.pow(page_size as u32);
+        let page_size = 1u32.checked_shl(u32::from(page_size)).ok_or_else(|| {
+            AppleCodesignError::InvalidBinary("invalid code directory page size".into())
+        })?;
         let spare2 = data.gread_with(offset, scroll::BE)?;
 
         let scatter_offset = if version >= CodeDirectoryVersion::SupportsScatter as u32 {
@@ -333,56 +353,46 @@ impl<'a> Blob<'a> for CodeDirectoryBlob<'a> {
                 (None, None, None, None, None)
             };
 
-        // Find trailing null in identifier string.
-        let ident = match data[ident_offset as usize..]
-            .split(|&b| b == 0)
-            .map(std::str::from_utf8)
-            .next()
-        {
-            Some(res) => {
-                Cow::from(res.map_err(|_| AppleCodesignError::CodeDirectoryMalformedIdentifier)?)
+        let hash_size = digest_size as usize;
+        let special_offset = (digest_offset as usize)
+            .checked_sub(
+                (n_special_slots as usize)
+                    .checked_mul(hash_size)
+                    .ok_or_else(invalid)?,
+            )
+            .ok_or_else(invalid)?;
+        if special_offset < *offset {
+            return Err(invalid());
+        }
+        // Strings live after the header, before the digest table, and must be NUL terminated.
+        let read_name = |start: u32| -> Option<Cow<'a, str>> {
+            let start = start as usize;
+            if start < *offset {
+                return None;
             }
-            None => {
-                return Err(AppleCodesignError::CodeDirectoryMalformedIdentifier);
-            }
+            let bytes = data.get(start..special_offset)?;
+            let nul = bytes.iter().position(|&b| b == 0)?;
+            std::str::from_utf8(&bytes[..nul]).ok().map(Cow::from)
         };
-
-        let team_name = if let Some(team_offset) = team_offset {
-            match data[team_offset as usize..]
-                .split(|&b| b == 0)
-                .map(std::str::from_utf8)
-                .next()
-            {
-                Some(res) => {
-                    Some(Cow::from(res.map_err(|_| {
-                        AppleCodesignError::CodeDirectoryMalformedTeam
-                    })?))
-                }
-                None => {
-                    return Err(AppleCodesignError::CodeDirectoryMalformedTeam);
-                }
-            }
-        } else {
-            None
-        };
+        let ident =
+            read_name(ident_offset).ok_or(AppleCodesignError::CodeDirectoryMalformedIdentifier)?;
+        let team_name = team_offset
+            .map(|start| read_name(start).ok_or(AppleCodesignError::CodeDirectoryMalformedTeam))
+            .transpose()?;
 
         let code_digests = get_hashes(
             data,
             digest_offset as usize,
             n_code_slots as usize,
-            digest_size as usize,
-        );
+            hash_size,
+        )?;
 
-        let special_digests = get_hashes(
-            data,
-            (digest_offset - (digest_size as u32 * n_special_slots)) as usize,
-            n_special_slots as usize,
-            digest_size as usize,
-        )
-        .into_iter()
-        .enumerate()
-        .map(|(i, h)| (CodeSigningSlot::from(n_special_slots - i as u32), h))
-        .collect();
+        let special_digests =
+            get_hashes(data, special_offset, n_special_slots as usize, hash_size)?
+                .into_iter()
+                .enumerate()
+                .map(|(i, h)| (CodeSigningSlot::from(n_special_slots - i as u32), h))
+                .collect();
 
         Ok(Self {
             version,

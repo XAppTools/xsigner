@@ -100,6 +100,17 @@ pub fn sign_macos_app(path: &Path, options: &MacSigningOptions<'_>) -> Result<()
         if is_macho(file)? {
             let data = fs::read(file)?;
             let mach = validate_platform(file, &data)?;
+            for slice in mach.iter_macho() {
+                if file == &main_executable {
+                    ensure!(
+                        slice.is_executable(),
+                        "Main application resource is not a Mach-O executable"
+                    );
+                }
+                if let Some(signature) = slice.code_signature()? {
+                    signature.all_code_directories()?;
+                }
+            }
             if file != &main_executable
                 && !options
                     .nested_entitlements
@@ -493,6 +504,10 @@ fn is_macho(file: &Path) -> Result<bool> {
 }
 
 fn validate_platform<'a>(file: &Path, data: &'a [u8]) -> Result<MachFile<'a>> {
+    use goblin::mach::{
+        cputype::{CPU_TYPE_ARM64, CPU_TYPE_X86_64},
+        header::{MH_BUNDLE, MH_DYLIB, MH_EXECUTE},
+    };
     let mach =
         MachFile::parse(data).with_context(|| format!("Invalid Mach-O {}", file.display()))?;
     ensure!(
@@ -501,6 +516,16 @@ fn validate_platform<'a>(file: &Path, data: &'a [u8]) -> Result<MachFile<'a>> {
         file.display()
     );
     for slice in mach.iter_macho() {
+        ensure!(
+            slice.macho.is_64
+                && matches!(slice.macho.header.cputype, CPU_TYPE_ARM64 | CPU_TYPE_X86_64)
+                && matches!(
+                    slice.macho.header.filetype,
+                    MH_EXECUTE | MH_DYLIB | MH_BUNDLE
+                ),
+            "Unsupported macOS Mach-O slice in {}",
+            file.display()
+        );
         ensure!(
             slice
                 .find_targeting()?
@@ -528,7 +553,7 @@ pub fn verify_macos_app(path: &Path) -> Result<()> {
     );
     for file in &files {
         if is_macho(file)? {
-            verify_binary(file)?;
+            verify_binary(file, file == &executable)?;
         }
         if file.ends_with("_CodeSignature/CodeResources") {
             verify_resources(file)?;
@@ -537,10 +562,16 @@ pub fn verify_macos_app(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify_binary(file: &Path) -> Result<()> {
+fn verify_binary(file: &Path, is_main: bool) -> Result<()> {
     let data = fs::read(file)?;
     let mach = validate_platform(file, &data)?;
     for slice in mach.iter_macho() {
+        if is_main {
+            ensure!(
+                slice.is_executable(),
+                "Main application resource is not a Mach-O executable"
+            );
+        }
         let signature = slice.code_signature()?.context("Missing code signature")?;
         let directory = signature
             .code_directory()?
@@ -1198,6 +1229,66 @@ mod tests {
         settings.set_entitlements_xml(SettingsScope::Main, std::str::from_utf8(&xml)?)?;
         UnifiedSigner::new(settings).sign_path_in_place(&nested)?;
         assert!(sign_macos_app(&path, &MacSigningOptions::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_embedded_signatures_are_rejected_without_panics() -> Result<()> {
+        use goblin::mach::load_command::CommandVariant;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Test.app");
+        app(&path, &binary(false, Platform::MacOs, MH_EXECUTE)?)?;
+        sign_macos_app(&path, &MacSigningOptions::default())?;
+        let executable = path.join("Contents/MacOS/Test");
+        let signed = fs::read(&executable)?;
+        let mach = MachFile::parse(&signed)?;
+        let slice = mach.iter_macho().next().unwrap();
+        let command = slice
+            .macho
+            .load_commands
+            .iter()
+            .find(|command| matches!(command.command, CommandVariant::CodeSignature(_)))
+            .unwrap()
+            .offset;
+        let embedded = slice
+            .find_signature_data()?
+            .unwrap()
+            .signature_file_start_offset;
+        let signature = slice.code_signature()?.unwrap();
+        let directory = embedded
+            + signature
+                .find_slot(CodeSigningSlot::CodeDirectory)
+                .unwrap()
+                .offset;
+        for (offset, bytes) in [
+            (command + 8, 0u32.to_le_bytes().to_vec()),
+            (command + 12, u32::MAX.to_le_bytes().to_vec()),
+            (embedded + 4, u32::MAX.to_be_bytes().to_vec()),
+            (embedded + 8, u32::MAX.to_be_bytes().to_vec()),
+            (embedded + 16, 0u32.to_be_bytes().to_vec()),
+            (embedded + 16, u32::MAX.to_be_bytes().to_vec()),
+            (directory + 16, 0u32.to_be_bytes().to_vec()),
+            (directory + 20, u32::MAX.to_be_bytes().to_vec()),
+            (directory + 24, u32::MAX.to_be_bytes().to_vec()),
+            (directory + 28, u32::MAX.to_be_bytes().to_vec()),
+            (directory + 36, vec![0]),
+            (directory + 39, vec![u8::MAX]),
+        ] {
+            let mut damaged = signed.clone();
+            damaged[offset..offset + bytes.len()].copy_from_slice(&bytes);
+            fs::write(&executable, damaged)?;
+            assert!(
+                verify_macos_app(&path).is_err(),
+                "verified malformed signature at offset {offset}"
+            );
+            assert!(
+                sign_macos_app(&path, &MacSigningOptions::default()).is_err(),
+                "signed malformed signature at offset {offset}"
+            );
+        }
+        let bad_type = dir.path().join("Library.app");
+        app(&bad_type, &binary(false, Platform::MacOs, MH_DYLIB)?)?;
+        assert!(sign_macos_app(&bad_type, &MacSigningOptions::default()).is_err());
         Ok(())
     }
 }

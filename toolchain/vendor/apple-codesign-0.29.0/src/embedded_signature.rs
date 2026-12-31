@@ -49,7 +49,12 @@ use {
     },
     cryptographic_message_syntax::SignedData,
     scroll::{IOwrite, Pread},
-    std::{borrow::Cow, cmp::Ordering, collections::HashMap, io::Write},
+    std::{
+        borrow::Cow,
+        cmp::Ordering,
+        collections::{HashMap, HashSet},
+        io::Write,
+    },
 };
 
 /// Defines header magic for various payloads.
@@ -1222,8 +1227,21 @@ impl<'a> EmbeddedSignature<'a> {
             ));
         }
 
-        let length = data.gread_with(offset, scroll::BE)?;
-        let count = data.gread_with(offset, scroll::BE)?;
+        let length: u32 = data.gread_with(offset, scroll::BE)?;
+        let count: u32 = data.gread_with(offset, scroll::BE)?;
+        let bounded = data
+            .get(..length as usize)
+            .ok_or(AppleCodesignError::SuperblobMalformed)?;
+        let table_end = (*offset)
+            .checked_add(
+                (count as usize)
+                    .checked_mul(8)
+                    .ok_or(AppleCodesignError::SuperblobMalformed)?,
+            )
+            .ok_or(AppleCodesignError::SuperblobMalformed)?;
+        if table_end > bounded.len() {
+            return Err(AppleCodesignError::SuperblobMalformed);
+        }
 
         // Following the SuperBlob header is an array of .count BlobIndex defining
         // the Blob that follow.
@@ -1236,20 +1254,28 @@ impl<'a> EmbeddedSignature<'a> {
         // helps detect invalid length advertisements in the blob payload.
         let mut blob_indices = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            blob_indices.push(data.gread_with::<BlobIndex>(offset, scroll::BE)?);
+            blob_indices.push(bounded.gread_with::<BlobIndex>(offset, scroll::BE)?);
         }
 
         let mut blobs = Vec::with_capacity(blob_indices.len());
+        let mut slots = HashSet::with_capacity(blob_indices.len());
 
         for (i, index) in blob_indices.iter().enumerate() {
             let end_offset = if i == blob_indices.len() - 1 {
-                data.len()
+                bounded.len()
             } else {
                 blob_indices[i + 1].offset as usize
             };
-
-            let full_slice = &data[index.offset as usize..end_offset];
+            if (index.offset as usize) < table_end || !slots.insert(index.typ) {
+                return Err(AppleCodesignError::SuperblobMalformed);
+            }
+            let full_slice = bounded
+                .get(index.offset as usize..end_offset)
+                .ok_or(AppleCodesignError::SuperblobMalformed)?;
             let (magic, blob_length, _) = read_blob_header(full_slice)?;
+            if blob_length < 8 {
+                return Err(AppleCodesignError::SuperblobMalformed);
+            }
 
             // Self-reported length can't be greater than the data we have.
             let blob_data = match blob_length.cmp(&full_slice.len()) {
