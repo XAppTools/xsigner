@@ -42,6 +42,17 @@ pub fn sign_macos_app(path: &Path, options: &MacSigningOptions<'_>) -> Result<()
     );
     let mut settings = SigningSettings::default();
     settings.set_shallow(false);
+    if let Some(identity) = options.identity {
+        validate_identity(identity)?;
+        identity.load_into_signing_settings(&mut settings)?;
+    }
+    let team = options.identity.and_then(|identity| {
+        identity
+            .cert
+            .as_ref()
+            .filter(|cert| cert.chains_to_apple_root_ca())
+            .and_then(AppleCertificate::apple_team_id)
+    });
     let mut entitlements = Dictionary::new();
     if let Some(file) = options.entitlements {
         entitlements = Value::from_file(file)?
@@ -65,17 +76,9 @@ pub fn sign_macos_app(path: &Path, options: &MacSigningOptions<'_>) -> Result<()
             "Nested entitlement executable does not exist: {}",
             relative.display()
         );
-        if entitlements.contains_key("keychain-access-groups") {
-            let profile = target
-                .parent()
-                .filter(|parent| parent.file_name().is_some_and(|name| name == "MacOS"))
-                .and_then(Path::parent)
-                .map(|base| base.join("embedded.provisionprofile"));
-            ensure!(
-                profile.is_some_and(|profile| profile.is_file() && !profile.is_symlink()),
-                "Keychain access groups require a matching nested macOS provisioning profile for {}",
-                relative.display()
-            );
+        if !has_embedded_profile(&target) {
+            validate_unprovisioned_entitlements(entitlements, team.as_deref())
+                .with_context(|| format!("Nested entitlements for {}", relative.display()))?;
         }
         let mut xml = Vec::new();
         Value::Dictionary(entitlements.clone()).to_writer_xml(&mut xml)?;
@@ -85,10 +88,6 @@ pub fn sign_macos_app(path: &Path, options: &MacSigningOptions<'_>) -> Result<()
         )?;
     }
 
-    if let Some(identity) = options.identity {
-        validate_identity(identity)?;
-        identity.load_into_signing_settings(&mut settings)?;
-    }
     ensure!(
         options.identity.is_some() || !options.secure_timestamp,
         "A secure timestamp requires certificate signing"
@@ -100,7 +99,24 @@ pub fn sign_macos_app(path: &Path, options: &MacSigningOptions<'_>) -> Result<()
     for file in &files {
         if is_macho(file)? {
             let data = fs::read(file)?;
-            validate_platform(file, &data)?;
+            let mach = validate_platform(file, &data)?;
+            if file != &main_executable
+                && !options
+                    .nested_entitlements
+                    .contains_key(file.strip_prefix(&path)?)
+                && !has_embedded_profile(file)
+            {
+                // The shared signer preserves embedded entitlements when no
+                // explicit override is supplied. Validate those rights too.
+                for slice in mach.iter_macho() {
+                    if let Some(entitlements) = slice.embedded_entitlements()? {
+                        validate_unprovisioned_entitlements(&entitlements, team.as_deref())
+                            .with_context(|| {
+                                format!("Embedded entitlements for {}", file.display())
+                            })?;
+                    }
+                }
+            }
             if options.hardened_runtime {
                 let relative = file
                     .strip_prefix(&path)?
@@ -135,10 +151,7 @@ pub fn sign_macos_app(path: &Path, options: &MacSigningOptions<'_>) -> Result<()
             &entitlements,
         )?;
     } else {
-        ensure!(
-            !entitlements.contains_key("keychain-access-groups"),
-            "Keychain access groups require a matching macOS provisioning profile"
-        );
+        validate_unprovisioned_entitlements(&entitlements, team.as_deref())?;
     }
     for file in &files {
         ensure!(
@@ -200,6 +213,73 @@ pub fn sign_macos_app(path: &Path, options: &MacSigningOptions<'_>) -> Result<()
             .as_ref()
             .context("Missing signing key")?
             .finish()?;
+    }
+    Ok(())
+}
+
+fn has_embedded_profile(executable: &Path) -> bool {
+    executable
+        .parent()
+        .filter(|parent| parent.file_name().is_some_and(|name| name == "MacOS"))
+        .and_then(Path::parent)
+        .filter(|contents| contents.file_name().is_some_and(|name| name == "Contents"))
+        .map(|contents| contents.join("embedded.provisionprofile"))
+        .is_some_and(|profile| profile.is_file() && !profile.is_symlink())
+}
+
+fn validate_unprovisioned_entitlements(
+    entitlements: &Dictionary,
+    team: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        !entitlements.contains_key("keychain-access-groups"),
+        "Keychain access groups require a matching macOS provisioning profile"
+    );
+    validate_app_groups(entitlements, team, None)
+}
+
+fn validate_app_groups(
+    entitlements: &Dictionary,
+    team: Option<&str>,
+    profile_entitlements: Option<&Dictionary>,
+) -> Result<()> {
+    const KEY: &str = "com.apple.security.application-groups";
+    let Some(groups) = entitlements.get(KEY) else {
+        return Ok(());
+    };
+    let groups = groups
+        .as_array()
+        .context("Application groups must be an array")?;
+    for group in groups {
+        let group = group
+            .as_string()
+            .context("Application group must be a string")?;
+        let (prefix, name) = group
+            .split_once('.')
+            .context("Invalid application group identifier")?;
+        ensure!(
+            !prefix.is_empty() && !name.is_empty() && !group.contains('*'),
+            "Invalid application group identifier: {group}"
+        );
+        if prefix == "group" {
+            let allowed = profile_entitlements
+                .and_then(|entitlements| entitlements.get(KEY))
+                .and_then(Value::as_array)
+                .context(
+                    "Registered application groups require a matching macOS provisioning profile",
+                )?;
+            ensure!(
+                allowed.iter().any(|entry| entry
+                    .as_string()
+                    .is_some_and(|pattern| allows_string(pattern, group))),
+                "Provisioning profile does not authorize application group {group}"
+            );
+        } else {
+            ensure!(
+                team == Some(prefix),
+                "Application group {group} must use the signing Apple team's identifier"
+            );
+        }
     }
     Ok(())
 }
@@ -317,7 +397,11 @@ fn validate_profile(
         allows_string(identifier, &expected),
         "Provisioning profile does not authorize {bundle_id}"
     );
+    validate_app_groups(entitlements, cert.apple_team_id().as_deref(), Some(allowed))?;
     for (name, value) in entitlements {
+        if name == "com.apple.security.application-groups" {
+            continue; // Each group was checked against its authorization above.
+        }
         if name == "com.apple.application-identifier" {
             ensure!(
                 value.as_string() == Some(&expected),
@@ -1039,6 +1123,81 @@ mod tests {
         let incompatible = dir.path().join("Phone.app");
         app(&incompatible, &binary(false, Platform::IOs, MH_EXECUTE)?)?;
         assert!(sign_macos_app(&incompatible, &MacSigningOptions::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn macos_application_groups_require_the_correct_authorization() -> Result<()> {
+        const KEY: &str = "com.apple.security.application-groups";
+        fn groups(values: &[&str]) -> Dictionary {
+            Dictionary::from_iter([(
+                KEY,
+                Value::Array(values.iter().map(|value| Value::from(*value)).collect()),
+            )])
+        }
+        let registered = groups(&["group.example.shared"]);
+        let legacy = groups(&["ABCDE12345.example.shared"]);
+        let allowed = groups(&["group.example.*"]);
+        assert!(validate_unprovisioned_entitlements(&registered, None).is_err());
+        assert!(validate_unprovisioned_entitlements(&legacy, None).is_err());
+        assert!(validate_unprovisioned_entitlements(&legacy, Some("OTHER12345")).is_err());
+        validate_unprovisioned_entitlements(&legacy, Some("ABCDE12345"))?;
+        validate_app_groups(&registered, None, Some(&allowed))?;
+        validate_app_groups(
+            &groups(&["group.example.shared", "ABCDE12345.example.shared"]),
+            Some("ABCDE12345"),
+            Some(&allowed),
+        )?;
+        assert!(validate_app_groups(&groups(&["group.unrelated"]), None, Some(&allowed)).is_err());
+        assert!(validate_app_groups(&groups(&["group.example.*"]), None, Some(&allowed)).is_err());
+        assert!(validate_app_groups(&registered, None, Some(&Dictionary::new())).is_err());
+        assert!(
+            validate_unprovisioned_entitlements(
+                &Dictionary::from_iter([(KEY, Value::from("invalid"))]),
+                None
+            )
+            .is_err()
+        );
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Test.app");
+        let executable = binary(false, Platform::MacOs, MH_EXECUTE)?;
+        app(&path, &executable)?;
+        app(&path.join("Contents/Helpers/Helper.app"), &executable)?;
+        let entitlements = dir.path().join("groups.entitlements");
+        Value::Dictionary(registered.clone()).to_file_xml(&entitlements)?;
+        assert!(
+            sign_macos_app(
+                &path,
+                &MacSigningOptions {
+                    entitlements: Some(&entitlements),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            sign_macos_app(
+                &path,
+                &MacSigningOptions {
+                    nested_entitlements: BTreeMap::from([(
+                        PathBuf::from("Contents/Helpers/Helper.app/Contents/MacOS/Test"),
+                        registered.clone()
+                    )]),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        // A pre-signed nested executable can carry rights that are imported by
+        // the shared signer even when the caller provides no explicit override.
+        let nested = path.join("Contents/Helpers/Helper.app");
+        let mut settings = SigningSettings::default();
+        let mut xml = Vec::new();
+        Value::Dictionary(registered).to_writer_xml(&mut xml)?;
+        settings.set_entitlements_xml(SettingsScope::Main, std::str::from_utf8(&xml)?)?;
+        UnifiedSigner::new(settings).sign_path_in_place(&nested)?;
+        assert!(sign_macos_app(&path, &MacSigningOptions::default()).is_err());
         Ok(())
     }
 }
